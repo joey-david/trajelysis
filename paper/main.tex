@@ -56,14 +56,17 @@ when a linear probe on hidden states forecasts settling (\emph{predicted}). Our 
   checker, and renders each trace as a river of futures (Figure~\ref{fig:river}).
   \item \textbf{Settled is not known.} Crossing the two tests at every cut splits reasoning into four phases:
   undecided, tentative (known but not settled), computing (settled but not known) and performative (settled and
-  known). Prior estimates of performative reasoning measure the known axis alone.
+  known). Most estimates of performative reasoning use the known axis alone; Wang and Zhu~\citep{wang2026gap}
+  show that the axes part, as free continuations recover the answer long before forced extraction does. We
+  measure both at every cut of every trace, wrong ones included.
   \item \textbf{Wrong answers are built, not chosen.} On problems a model solves only sometimes, traces that end
   wrong start with most futures still reaching the reference answer and drift to their error over many steps,
   few of which pass a fork test. On MMLU-Pro, by contrast, wrong traces start wrong.
   \item \textbf{A fair test of latent readouts.} Scored only on what a monitor has at the cut and within
   problems, hidden-state probes add little to position and token entropy for telling when a trace settles;
   most of their pooled skill is knowing which problems stay open. A comparison that looks ahead reports a gain
-  of $+0.27$ AUROC that the fair one does not.
+  of $+0.27$ AUROC that the fair one does not. Bulut~\citep{bulut2026problem} reaches the same verdict on pooled
+  probe scores with two other small models.
   \item \textbf{What marks a fork.} We test which signals from a single forward pass point at the steps where
   futures change: hidden-state movement, jumps in the probe's forecast, and the token entropy that work on
   forking tokens relies on~\citep{wang2025entropy}.

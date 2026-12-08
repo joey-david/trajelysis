@@ -3,7 +3,10 @@
 \paragraph{Reading decisions off reasoning traces.} Early answering truncates a chain of thought and asks for an
 answer~\citep{lanham2023faithfulness}; applied to reasoning models it finds that much of the trace follows the point
 where a forced answer is already right~\citep{boppana2026theater}. Logit-lens and step-level readouts reach a similar
-picture~\citep{li2026performative}. Probes on hidden states predict whether a trace will be correct~\citep{zhang2025know}
+picture~\citep{li2026performative}. Wang and Zhu~\citep{wang2026gap} set the two readouts side by side on Qwen3
+and GPT-OSS: eight free continuations from a prefix recover the answer long before a forced answer gives it, and
+52--88\% of reasoning tokens follow the point where it is recoverable. Our computing phase is that gap, dated cut by
+cut within each trace. Probes on hidden states predict whether a trace will be correct~\citep{zhang2025know}
 and decode an answer before it is written, which can then be steered~\citep{cox2026posthoc}. Han et
 al.~\citep{han2026decodability} separate decodability of the final answer from a signal that the answer is about to be
 emitted, and show that the second can masquerade as the first. Our silent-cut control applies their concern to
@@ -13,7 +16,11 @@ forecasts of resampled outcomes.
 distribution changes~\citep{bigelow2024forking}, and later work makes this cheaper by modelling the change
 points~\citep{bigelow2026fast}. Thought Anchors and Thought Branches resample reasoning sentences to measure how much
 each one matters to the answer~\citep{bogdan2025anchors,macar2025branches}. Monte Carlo rollouts from a prefix are
-also the standard way to label process rewards~\citep{wang2024shepherd}. Zur et al.~\citep{zur2025road} come closest to
+also the standard way to label process rewards~\citep{wang2024shepherd}. Bulut~\citep{bulut2026problem} warns that
+transitions found by truncating and resampling can reflect a growing token budget rather than the prefix, and that
+pooled probe scores can reflect problem difficulty. Our continuations share the trace's total budget (all but 18 of the
+41,305 continuations that run out stop exactly at the run's budget, prefix included), so the matched-budget restart at every cut is the resample before
+any reasoning, which we report; and we score probes within problems. Zur et al.~\citep{zur2025road} come closest to
 our question, training probes on hidden states to predict outcome distributions from resampling, on ten multiple-choice
 questions with an instruction model. Work on token entropy in reinforcement learning treats high-entropy tokens as
 forks~\citep{wang2025entropy}; we test whether entropy marks the steps where resampled outcomes actually change.
