@@ -172,17 +172,9 @@ header > * { pointer-events: auto; }
 #edits li { padding: 2px 0; }
 #edits li.hint { list-style: none; margin-left: -20px; }
 
-#chat { display: flex; flex-direction: column; }
-#chat[hidden] { display: none; }
-#chat-log { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
-#chat-log .you { align-self: flex-end; max-width: 85%; padding: 6px 9px; border-radius: 8px; background: var(--line); }
-#chat-log .claude { max-width: 95%; }
-#chat-log .tool { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-#chat-log .tool span { opacity: 0.7; }
-#chat-log .error { color: #ff8a7a; }
-#chat form { margin-top: 8px; }
-#chat form div { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
-
+#agent { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+#agent p { margin: 0 0 8px; color: var(--muted); }
+#agent #agent-prompt { padding: 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.3); color: var(--ink); font-size: 12px; user-select: all; }
 /* ---------- neuron view ---------- */
 
 #neurons {

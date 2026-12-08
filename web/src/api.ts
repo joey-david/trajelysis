@@ -27,6 +27,19 @@ export async function getState(): Promise<State> {
   return s;
 }
 
+/** Agents edit the model from outside the page; check for their changes once a second. */
+export async function watchState(): Promise<void> {
+  let last = "";
+  for (;;) {
+    try {
+      const s = await (await fetch("/api/state")).json();
+      const key = JSON.stringify(s);
+      if (key !== last) { last = key; publish(s); }
+    } catch { /* server restarting */ }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
 let busy = 0;
 const busyListeners: ((n: number) => void)[] = [];
 export const onBusy = (f: (n: number) => void) => busyListeners.push(f);
@@ -36,23 +49,11 @@ const setBusy = (d: number) => { busy += d; busyListeners.forEach((f) => f(busy)
 export async function tool<T = unknown>(name: string, args: Record<string, unknown> = {}): Promise<T> {
   setBusy(1);
   try {
-    const r = await fetch(`/api/tools/${name}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) });
+    const r = await fetch(`/api/tools/${name}?state=1`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) });
     const body = await r.json();
     if (!r.ok) throw new Error(body.detail ?? r.statusText);
     publish(body.state);
     return body.result as T;
-  } finally {
-    setBusy(-1);
-  }
-}
-
-export async function chat(text: string): Promise<{ type: string; text?: string; name?: string; input?: unknown; error?: boolean }[]> {
-  setBusy(1);
-  try {
-    const r = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }) });
-    const body = await r.json();
-    if (body.state) publish(body.state);
-    return body.events ?? [{ type: "error", text: body.detail ?? r.statusText }];
   } finally {
     setBusy(-1);
   }

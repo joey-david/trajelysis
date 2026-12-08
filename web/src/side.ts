@@ -1,7 +1,7 @@
 // The panel on the right: what is selected and what can be done to it, a prompt run before and after the edits,
-// the edits in force, and a chat with Claude that uses the same tools.
+// the edits in force (made here or by a connected agent), and the prompt that connects an agent.
 
-import { type Edit, type NeuronInfo, type RunResult, type State, chat, onBusy, onState, tool } from "./api";
+import { type Edit, type NeuronInfo, type RunResult, type State, onBusy, onState, tool } from "./api";
 import { formatValue } from "./overlay";
 import type { Target } from "./targets";
 
@@ -13,11 +13,15 @@ const pct = (p: number) => (p >= 0.0995 ? `${(p * 100).toFixed(0)}%` : p >= 0.00
 export class Side {
   private targets: Target[] = [];
   private lastRun: { prompt: string; tokens: number } | null = null;
+  private editsKey = "";
+  private running: Promise<void> | null = null;
+  private rerun = false;
   onEdited: () => void = () => {};
 
   constructor() {
     const root = $("#side");
-    root.querySelectorAll<HTMLButtonElement>(".tabs button").forEach((b) => b.addEventListener("click", () => this.tab(b.dataset.tab!)));
+    $("#connect").addEventListener("click", () => { $("#agent").hidden = !$("#agent").hidden; });
+    $("#agent-copy").addEventListener("click", () => this.copy());
     $("#run").addEventListener("click", () => this.run());
     $<HTMLTextAreaElement>("#prompt").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); this.run(); }
@@ -30,25 +34,35 @@ export class Side {
         out.textContent = `Saved to ${r.folder}`;
       } catch (err) { out.textContent = (err as Error).message; }
     });
-    $<HTMLFormElement>("#chat form").addEventListener("submit", (e) => { e.preventDefault(); this.send(); });
-    $("#chat-reset").addEventListener("click", async () => {
-      await fetch("/api/chat/reset", { method: "POST" });
-      $("#chat-log").replaceChildren();
-    });
     onState((s) => this.state(s));
     onBusy((n) => root.classList.toggle("busy", n > 0));
   }
 
-  tab(name: string): void {
-    $("#side").querySelectorAll<HTMLButtonElement>(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
-    $("#side").querySelectorAll<HTMLElement>(".pane").forEach((p) => { p.hidden = p.id !== name; });
+  /* ---------- agents ---------- */
+
+  /** The text a user pastes into Claude Code, Codex or agy: where Loupe is, and where its guide is. */
+  private prompt(model: string): string {
+    return `Loupe is running at ${location.origin} with ${model} open, and I'm watching it in my browser. ` +
+      `Read ${location.origin}/agent.md with curl and follow it to inspect and edit the model through Loupe's HTTP API. ` +
+      `Then tell me you're connected and wait for my request.`;
+  }
+
+  private async copy(): Promise<void> {
+    const text = $("#agent-prompt").textContent ?? "", done = $("#agent-copy");
+    try {
+      await navigator.clipboard.writeText(text);
+      done.textContent = "Copied";
+    } catch {
+      getSelection()?.selectAllChildren($("#agent-prompt"));
+      done.textContent = "Press ⌘C";
+    }
+    setTimeout(() => { done.textContent = "Copy"; }, 1500);
   }
 
   /* ---------- selection ---------- */
 
   select(targets: Target[], value?: number): void {
     this.targets = targets;
-    this.tab("edit");
     const box = $("#selection");
     if (!targets.length) {
       box.innerHTML = `<p class="hint">Click the map to select a weight, a neuron or head, a matrix or a layer.</p>`;
@@ -118,20 +132,26 @@ export class Side {
     });
   }
 
-  /** Make an edit, then rerun the latest prompt so its effect shows at once. */
+  /** Make an edit; `state` then reruns the prompt. */
   private async act(f: () => Promise<unknown>): Promise<void> {
     const err = $("#edit-error");
     err.textContent = "";
     try {
       await f();
-      this.onEdited();
-      if (this.lastRun) await this.run(this.lastRun.prompt);
     } catch (e) { err.textContent = (e as Error).message; }
   }
 
   /* ---------- prompt ---------- */
 
+  /** Run the prompt; a request made while one is running waits and runs once, with the latest edits. */
   async run(prompt = $<HTMLTextAreaElement>("#prompt").value): Promise<void> {
+    if (this.running) { this.rerun = true; return this.running; }
+    this.running = this.runOnce(prompt);
+    try { await this.running; } finally { this.running = null; }
+    if (this.rerun) { this.rerun = false; await this.run(); }
+  }
+
+  private async runOnce(prompt: string): Promise<void> {
     if (!prompt.trim()) return;
     const out = $("#output");
     if (!this.lastRun) out.innerHTML = `<p class="hint">Loading the model…</p>`;
@@ -162,36 +182,14 @@ export class Side {
     list.innerHTML = s.edits.length ? s.edits.map((e: Edit) => `<li>${escape(e.label)}</li>`).join("") : `<li class="hint">No edits yet.</li>`;
     $<HTMLButtonElement>("#undo").disabled = !s.edits.length;
     $<HTMLButtonElement>("#export").disabled = !s.edits.length;
+    $("#agent-prompt").textContent = this.prompt(s.model);
+    // Rerun the prompt whenever the edits change, whether made here or by an agent.
+    const key = JSON.stringify(s.edits);
+    if (key !== this.editsKey) {
+      const first = !this.editsKey;
+      this.editsKey = key;
+      if (!first && this.lastRun) this.run(this.lastRun.prompt);
+    }
     $("#live").textContent = s.live.state === "ready" ? `on ${s.live.device}` : s.live.state === "loading" ? "loading…" : s.live.state === "error" ? `error: ${s.live.error}` : "";
-  }
-
-  /* ---------- chat ---------- */
-
-  private async send(): Promise<void> {
-    const input = $<HTMLTextAreaElement>("#chat textarea"), log = $("#chat-log");
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = "";
-    const add = (cls: string, html: string) => {
-      const el = document.createElement("div");
-      el.className = cls;
-      el.innerHTML = html;
-      log.append(el);
-      log.scrollTop = log.scrollHeight;
-      return el;
-    };
-    add("you", escape(text));
-    const wait = add("tool", "…");
-    const events = await chat(text);
-    wait.remove();
-    for (const e of events) {
-      if (e.type === "text") add("claude", escape(e.text ?? "").replace(/\n/g, "<br>"));
-      else if (e.type === "tool") add(`tool${e.error ? " error" : ""}`, `${escape(e.name ?? "")} <span>${escape(JSON.stringify(e.input))}</span>`);
-      else add("error", escape(e.text ?? ""));
-    }
-    if (events.some((e) => e.type === "tool")) {
-      this.onEdited();
-      if (this.lastRun) await this.run(this.lastRun.prompt);
-    }
   }
 }

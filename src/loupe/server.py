@@ -1,7 +1,8 @@
 """The HTTP API behind the viewer, and the built front end.
 
 Read-only map data (structure, tiles, values) has its own endpoints; everything that acts on the model goes
-through the tool registry at /api/tools/<name>, which the page, the chat and the MCP server share.
+through the tool registry at /api/tools/<name>, which the page, outside agents (shown how by /agent.md) and the
+MCP server share.
 """
 
 from __future__ import annotations
@@ -11,27 +12,25 @@ import threading
 from pathlib import Path
 
 import numpy as np
-from fastapi import Body, FastAPI, HTTPException, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from loupe.chat import Chat
 from loupe.session import Session
-from loupe.tools import TOOLS, Context, call
+from loupe.tools import TOOLS, Context, call, guide
 
 STATIC = Path(__file__).parent / "static"
 
 
 def create_app(ref: str, revision: str | None = None, cache: Path | None = None, device: str | None = None) -> FastAPI:
     lock = threading.Lock()
-    chat = Chat()
 
     def open_model(name: str) -> Session:
-        """Open another model in place of the current one; its edits and the chat are dropped."""
+        """Open another model in place of the current one; its edits are dropped."""
         with lock:
             new = Session(name, cache=cache, device=device)
             old, ctx.session = ctx.session, new
             old.close()
-            chat.reset()
             return new
 
     ctx = Context(Session(ref, revision, cache=cache, device=device), open_model)
@@ -86,31 +85,28 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
     def list_tools() -> list:
         return [t.spec() for t in TOOLS.values()]
 
-    @app.post("/api/tools/{name}")
-    def call_tool(name: str, args: dict = Body(default={})) -> dict:
+    def run_tool(name: str, args: dict):
         if name not in TOOLS:
             raise HTTPException(404, f"no tool {name}")
         try:
-            result = call(ctx, name, args)
+            return call(ctx, name, args)
         except (TypeError, ValueError, RuntimeError, KeyError, IndexError) as err:
-            raise HTTPException(400, f"{type(err).__name__}: {err}") from err
-        return {"result": result, "state": ctx.session.state()}
+            raise HTTPException(400, f"{name}: {type(err).__name__}: {err}") from err
 
-    @app.post("/api/chat")
-    def post_chat(text: str = Body(embed=True)) -> dict:
-        try:
-            events = chat.send(ctx, text)
-        except Exception as err:  # missing credentials, network, API errors: show them in the chat
-            text = f"{type(err).__name__}: {err}"
-            if "authentication" in str(err):
-                text = "No Claude credentials: set ANTHROPIC_API_KEY or run `ant auth login`, then restart loupe."
-            events = [{"type": "error", "text": text}]
-        return {"events": events, "state": ctx.session.state()}
+    @app.post("/api/tools/{name}")
+    def call_tool(name: str, args: dict = Body(default={}), state: bool = False):
+        """The tool's result; with ?state=1 (the page) also the edits in force and tile versions."""
+        result = run_tool(name, args)
+        return {"result": result, "state": ctx.session.state()} if state else result
 
-    @app.post("/api/chat/reset")
-    def reset_chat() -> dict:
-        chat.reset()
-        return {}
+    @app.post("/api/batch")
+    def call_batch(calls: list[dict] = Body()) -> list:
+        """Several tool calls in order, in one request; the first error stops the rest."""
+        return [run_tool(c["tool"], c.get("args", {})) for c in calls]
+
+    @app.get("/agent.md", response_class=PlainTextResponse)
+    def agent_guide(request: Request) -> str:
+        return guide(ctx, str(request.base_url).rstrip("/"))
 
     if STATIC.exists():
         app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

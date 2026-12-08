@@ -16,7 +16,6 @@ dependencies = [
   "huggingface_hub>=1.0",
   "fastapi>=0.110",
   "uvicorn>=0.29",
-  "anthropic>=2.18.0",
   "mcp>=2.3.0",
 ]
 

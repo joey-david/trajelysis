@@ -28,12 +28,10 @@ and both continuations. Edits are undoable, and Export saves the edited model to
 transformers can load. The Neurons view shows every MLP neuron's output at the last prompt token; click one to
 see the tokens it raises and lowers and where it fired. Click the model name to open another from the hub.
 
-Agents get the same operations as tools: `GET /api/tools` lists them and `POST /api/tools/<name>` calls one.
-The Chat tab runs Claude on them (it needs `ANTHROPIC_API_KEY` or `ant auth login`; `LOUPE_CHAT_MODEL` picks
-the model), and `loupe-mcp` serves them over MCP to any other agent, acting on the running Loupe:
-
-```bash
-claude mcp add loupe -- uv --directory /path/to/loupe run loupe-mcp
-```
+Any agent that can run curl (Claude Code, Codex, agy) can operate the model too: "Connect an agent" in the
+panel copies a prompt to paste into it. The prompt points the agent to `/agent.md`, a guide written from the
+tool registry, and the agent then calls `POST /api/tools/<name>` (or `/api/batch` for several calls). Its edits
+show on the map and rerun your prompt as it makes them. `loupe-mcp` serves the same tools over MCP for agents
+you would rather configure once: `claude mcp add loupe -- uv --directory /path/to/loupe run loupe-mcp`.
 
 Trajelysis, the reasoning-trace study this repository held before, is on the `trajelysis` branch.

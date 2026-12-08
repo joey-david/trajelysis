@@ -1,12 +1,14 @@
 """What an agent (or the page's own buttons) can do to the open model, as named tools with JSON schemas.
 
-The same registry backs the HTTP API (`/api/tools`), the in-page chat and the MCP server, so every client sees
-the same operations and every edit goes through the session, which keeps the map in step with the model.
+The same registry backs the page's buttons, the HTTP API that outside agents call (described to them by `guide`)
+and the MCP server, so every client sees the same operations and every edit goes through the session, which
+keeps the map in step with the model.
 """
 
 from __future__ import annotations
 
 import itertools
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -211,6 +213,55 @@ TOOLS = {t.name: t for t in [
     Tool("search_models", "Search the Hugging Face hub for text-generation models.", obj(query=STR, limit=INT), search_models),
     Tool("open_model", "Open another model by hub id or local folder; drops all edits.", obj(["model"], model=STR), open_model),
 ]}
+
+
+def signature(t: Tool) -> str:
+    """`edit_neurons(layer: int, neurons: int[], op: scale|clamp, value: number)`; optional arguments end in `?`."""
+    def kind(s: dict) -> str:
+        if "enum" in s:
+            return "|".join(s["enum"])
+        return f"{kind(s['items'])}[]" if s.get("type") == "array" else {"integer": "int"}.get(s["type"], s["type"])
+    req = set(t.schema["required"])
+    args = [f"{k}{'' if k in req else '?'}: {kind(v)}" for k, v in t.schema["properties"].items()]
+    return f"{t.name}({', '.join(args)})"
+
+
+def guide(ctx: Context, url: str) -> str:
+    """Instructions for an outside agent (Claude Code, Codex, ...) to operate this Loupe over HTTP with curl."""
+    model = json.dumps(describe_model(ctx), separators=(",", ":"))
+    tools = "\n".join(f"- `{signature(t)}`: {t.description}" for t in TOOLS.values())
+    return f"""# Operating Loupe
+
+Loupe is running at {url}. It holds an open-weights language model in memory and shows its weights to the user
+as a map in their browser. You can inspect and edit the model; every edit appears on the user's map and in their
+before/after panel as you make it. Edits are undoable, so try things.
+
+## Calling a tool
+
+    curl -s {url}/api/tools/NAME -H 'content-type: application/json' -d '{{"arg": 1}}'
+
+The reply is the tool's result as JSON; errors come back as HTTP 400 with `{{"detail": "..."}}`. To make several
+calls in one request, in order, stopping at the first error:
+
+    curl -s {url}/api/batch -H 'content-type: application/json' -d '[{{"tool": "edit_neurons", "args": {{...}}}}, {{"tool": "run", "args": {{...}}}}]'
+
+## Tools (`?` marks optional arguments)
+
+{tools}
+
+## The model now
+
+{model}
+
+## How to work
+
+- A neuron is an MLP unit: neuron i of a layer is row i of gate_proj and up_proj and column i of down_proj.
+  Single neurons are redundant; expect small effects (KL around 0.001) unless you edit many or strong ones.
+- `run` a prompt before `top_neurons` or `neuron_info`: they read the activations of the latest run.
+- Report what changed with the numbers from `run` (probabilities of the top tokens, KL, the continuations).
+- Do not `open_model` or `export` unless the user asks: opening drops all edits, exporting writes to disk.
+- The first `run` loads the model and can take half a minute.
+"""
 
 
 def call(ctx: Context, name: str, args: dict) -> Any:

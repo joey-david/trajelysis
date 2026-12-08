@@ -28,7 +28,12 @@
     <div id="neuron-tip" hidden></div>
   </section>
   <aside id="side">
-    <div class="tabs"><button data-tab="edit" class="on">Edit</button><button data-tab="chat">Chat</button><span id="live"></span></div>
+    <div class="tabs"><button id="connect" title="Let Claude Code, Codex or another agent operate this model">Connect an agent</button><span id="live"></span></div>
+    <div id="agent" hidden>
+      <p>Paste this into Claude Code, Codex or any agent that can run curl. It reads a guide and then edits the model here; you see its edits as it makes them.</p>
+      <p id="agent-prompt"></p>
+      <button id="agent-copy">Copy</button>
+    </div>
     <div class="pane" id="edit">
       <div id="selection"><p class="hint">Click the map to select a weight, a neuron or head, a matrix or a layer.</p></div>
       <p id="edit-error" class="error"></p>
@@ -40,13 +45,6 @@
       <div class="edits-head"><span>Edits</span><button id="undo" disabled>Undo</button><button id="export" disabled>Export</button></div>
       <ol id="edits"><li class="hint">No edits yet.</li></ol>
       <p id="exported" class="hint"></p>
-    </div>
-    <div class="pane" id="chat" hidden>
-      <div id="chat-log"></div>
-      <form>
-        <textarea rows="2" placeholder="Ask Claude to inspect or edit the model" spellcheck="false"></textarea>
-        <div><button type="button" id="chat-reset">Clear</button><button type="submit">Send</button></div>
-      </form>
     </div>
   </aside>
   <div id="progress"></div>

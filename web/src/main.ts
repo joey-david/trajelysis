@@ -4,7 +4,7 @@
 // editing in the side panel.
 
 import "./app.css";
-import { getState, onState } from "./api";
+import { onState, watchState } from "./api";
 import { buildLayout } from "./layout";
 import { Overlay, cellRect } from "./overlay";
 import { NeuronView } from "./neurons";
@@ -169,7 +169,7 @@ async function start(): Promise<void> {
   };
   requestAnimationFrame(loop);
   ui.progress();
-  getState();
+  watchState();
 }
 
 start();

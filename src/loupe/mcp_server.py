@@ -39,7 +39,7 @@ async def list_tools(ctx, params) -> types.ListToolsResult:
 async def call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
     try:
         out = await asyncio.to_thread(request, f"/api/tools/{params.name}", params.arguments or {})
-        text, error = json.dumps(out["result"], default=str), False
+        text, error = json.dumps(out, default=str), False
     except (RuntimeError, urllib.error.URLError) as err:
         text, error = f"{err} (is `loupe` running at {URL}?)" if isinstance(err, urllib.error.URLError) else str(err), True
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=error)
