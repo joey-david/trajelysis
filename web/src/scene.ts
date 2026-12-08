@@ -2,6 +2,9 @@
 // is split where its texels would cover more than about 1.5 screen pixels, and drawn where they would not. A
 // tile still loading is stood in for by the nearest coarser tile that is here. The same walk serves the flat
 // map and the tower, since it only asks how far each tile is from the camera.
+//
+// Each tile is cross-faded with its parent: just after a split it looks exactly like the parent did, and it
+// becomes itself as its texels grow from 0.75 to 1.5 pixels, when it splits in turn. So zooming never pops.
 
 import * as THREE from "three";
 import { type Layout, type Piece, type Placed, regionRect } from "./layout";
@@ -20,26 +23,36 @@ const vertexShader = /* glsl */ `
 // less, so their contrast is raised to keep real structure (outlier channels, heads, rare tokens) visible.
 const fragmentShader = /* glsl */ `
   uniform sampler2D tex;
+  uniform sampler2D parentTex;
   uniform vec4 uvRect;
+  uniform vec4 parentRect;
   uniform float transposed;
   uniform float ref;
   uniform float level;
+  uniform float fade; // 1: look like the parent, 0: like this tile
   varying vec2 vUv;
   const vec3 bg = vec3(0.063, 0.071, 0.086);
   const vec3 neutral = vec3(0.80, 0.83, 0.87);
   const vec3 warm = vec3(1.0, 0.56, 0.24);
   const vec3 cool = vec3(0.27, 0.64, 1.0);
-  void main() {
-    vec2 d = vec2(vUv.x, 1.0 - vUv.y);            // across, down
-    vec2 cr = transposed > 0.5 ? d.yx : d;          // (column, row) fractions within the quad
-    vec2 t = vec2(mix(uvRect.x, uvRect.z, cr.x), mix(uvRect.y, uvRect.w, cr.y));
-    vec2 mr = texture2D(tex, t).rg;
-    if (mr.y < 0.0) discard;                        // outside the tensor
-    float gain = min(1.1, 0.3 * pow(1.45, level));
+  vec3 colour(vec2 mr, float lvl) {
+    float gain = min(1.1, 0.3 * pow(1.45, lvl));
     float lum = clamp(0.5 + gain * log2(max(mr.y, 1e-12) / ref), 0.03, 1.0);
     float coherence = clamp(abs(mr.x) / max(mr.y, 1e-12), 0.0, 1.0);
     vec3 hue = mix(neutral, mr.x >= 0.0 ? warm : cool, coherence);
-    gl_FragColor = vec4(mix(bg, hue, lum), 1.0);
+    return mix(bg, hue, lum);
+  }
+  void main() {
+    vec2 d = vec2(vUv.x, 1.0 - vUv.y);            // across, down
+    vec2 cr = transposed > 0.5 ? d.yx : d;          // (column, row) fractions within the quad
+    vec2 mr = texture2D(tex, vec2(mix(uvRect.x, uvRect.z, cr.x), mix(uvRect.y, uvRect.w, cr.y))).rg;
+    if (mr.y < 0.0) discard;                        // outside the tensor
+    vec3 c = colour(mr, level);
+    if (fade > 0.0) {
+      vec2 pr = texture2D(parentTex, vec2(mix(parentRect.x, parentRect.z, cr.x), mix(parentRect.y, parentRect.w, cr.y))).rg;
+      if (pr.y >= 0.0) c = mix(c, colour(pr, level + 1.0), fade);
+    }
+    gl_FragColor = vec4(c, 1.0);
   }`;
 
 interface Source {
@@ -81,8 +94,12 @@ export class MapScene {
   }
 
   /** Decide which tiles are drawn, ask for missing ones, and render. */
+  /** True while a newly arrived tile is still fading in. */
+  fading = false;
+
   draw(space: Space): void {
     this.frame++;
+    this.fading = false;
     this.tiles.frame = this.frame;
     const cam = space.camera;
     cam.updateMatrixWorld();
@@ -124,21 +141,34 @@ export class MapScene {
     if (finer) {
       for (const [dy, dx] of CHILDREN) this.visit(cam, o, p, piece, index, level - 1, 2 * ty + dy, 2 * tx + dx, src);
     } else if (src) {
-      this.quad(p, index, rect, [r0, r1, c0, c1], src, o);
+      const px = (2 ** src.level * this.focal) / dist; // screen pixels per texel of the tile drawn
+      const fade = 1 - Math.min(1, Math.max(0, Math.log2(px / 0.75)));
+      const parentKey = tileKey(p.tensor, src.level + 1, src.ty >> 1, src.tx >> 1);
+      const hasParent = src.level < topLevel(p.rows, p.cols);
+      const parent = hasParent ? this.tiles.get(parentKey) : undefined;
+      if (hasParent && !parent && fade > 0) this.want.push({ tensor: p.tensor, level: src.level + 1, y: src.ty >> 1, x: src.tx >> 1, priority: -(src.level + 1) * 1e12 + dist });
+      this.quad(p, index, rect, [r0, r1, c0, c1], src, o, parent ? { key: parentKey, tile: parent, level: src.level + 1, ty: src.ty >> 1, tx: src.tx >> 1 } : null, fade);
     }
   }
 
   /** Draw rows r0..r1, columns c0..c1 of a piece with a source tile's texture. */
-  private quad(p: Placed, index: number, [x, y, w, h]: number[], [r0, r1, c0, c1]: number[], src: Source, o: number[]): void {
-    const key = `${src.key}>${index}:${r0},${r1},${c0},${c1}`;
+  private quad(p: Placed, index: number, [x, y, w, h]: number[], [r0, r1, c0, c1]: number[], src: Source, o: number[], parent: Source | null, fade: number): void {
+    const key = `${src.key}>${index}:${r0},${r1},${c0},${c1}${parent ? "+" : ""}`;
     let q = this.quads.get(key);
     if (!q) {
-      const span = TILE * 2 ** src.level, y0 = src.ty * span, x0 = src.tx * span;
+      // Where rows r0..r1 and columns c0..c1 fall in a tile's texture.
+      const rect = (t: Source) => {
+        const span = TILE * 2 ** t.level, y0 = t.ty * span, x0 = t.tx * span;
+        return new THREE.Vector4((c0 - x0) / span, (r0 - y0) / span, (c1 - x0) / span, (r1 - y0) / span);
+      };
       const material = new THREE.ShaderMaterial({
         vertexShader, fragmentShader, side: THREE.DoubleSide,
         uniforms: {
           tex: { value: src.tile.tex },
-          uvRect: { value: new THREE.Vector4((c0 - x0) / span, (r0 - y0) / span, (c1 - x0) / span, (r1 - y0) / span) },
+          parentTex: { value: (parent ?? src).tile.tex },
+          uvRect: { value: rect(src) },
+          parentRect: { value: rect(parent ?? src) },
+          fade: { value: 0 },
           transposed: { value: p.transpose ? 1 : 0 },
           ref: { value: 1 },
           level: { value: src.level },
@@ -154,5 +184,9 @@ export class MapScene {
     q.frame = this.frame;
     q.mesh.position.set(x + w / 2 + o[0], -(y + h / 2 + o[1]), o[2]);
     q.material.uniforms.ref.value = this.tiles.rms.get(p.tensor) ?? 1;
+    // A tile that just arrived starts out looking like its parent, which was drawn in its place.
+    const young = Math.max(0, 1 - (performance.now() - src.tile.born) / 300);
+    if (young > 0 && parent) this.fading = true;
+    q.material.uniforms.fade.value = parent ? Math.max(fade, young) : 0;
   }
 }

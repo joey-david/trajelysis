@@ -130,6 +130,7 @@ async function start(): Promise<void> {
     if (moving || dirty) {
       dirty = false;
       scene.draw(space);
+      if (scene.fading) dirty = true;
       overlay.draw(space);
       ui.crumbs(space);
       ui.hover(space.width, space.height, pointer?.x ?? 0, pointer?.y ?? 0, pointer && !drag ? space.pick(pointer.x, pointer.y) : null);

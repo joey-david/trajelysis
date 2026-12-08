@@ -4,6 +4,7 @@ import * as THREE from "three";
 import { TILE } from "./types";
 
 export interface Tile {
+  born: number; // when it arrived, to fade it in
   tex: THREE.DataTexture;
   data: Uint16Array; // half floats, row-major, two channels
   used: number;
@@ -80,7 +81,7 @@ export class Tiles {
       tex.minFilter = tex.magFilter = THREE.NearestFilter;
       tex.generateMipmaps = false;
       tex.needsUpdate = true;
-      this.cache.set(key, { tex, data, used: this.frame });
+      this.cache.set(key, { tex, data, used: this.frame, born: performance.now() });
       if (!this.rms.has(w.tensor)) this.rms.set(w.tensor, rootMeanSquare(data));
       this.evict();
       this.onLoad();
