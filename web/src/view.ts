@@ -56,6 +56,14 @@ export class View {
     this.tx = this.cx; this.ty = this.cy; this.ts = this.s;
   }
 
+  /** Put the view somewhere at once, ending any motion. */
+  set(cx: number, cy: number, s: number): void {
+    this.anchor = null;
+    this.flight = null;
+    this.tx = cx; this.ty = cy; this.ts = Math.min(this.maxScale, Math.max(this.minScale, s));
+    this.jump();
+  }
+
   jump(): void {
     this.cx = this.tx; this.cy = this.ty; this.s = this.ts;
   }

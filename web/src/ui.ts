@@ -1,26 +1,20 @@
 // The few controls around the map: where you are, what is under the cursor, search, and download progress.
 
-import { type Frame, type Layout, type Piece, type Placed, labelOf, pieceSize } from "./layout";
+import { type Frame, type Layout, labelOf, pieceSize } from "./layout";
 import { cellRect, formatValue } from "./overlay";
+import type { Pick, Space } from "./space";
 import type { Tiles } from "./tiles";
 import type { Structure } from "./types";
-import type { Rect, View } from "./view";
+import type { Rect } from "./view";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const escape = (s: string) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
 const compact = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : `${n}`);
 
-export interface Hit {
-  placed: Placed;
-  piece: Piece;
-  row: number;
-  col: number;
-}
-
 const frameName = (f: Frame) => (f.kind === "block" ? `layer ${f.label}` : f.label);
 
 export class Ui {
-  private fly: (r: Rect, select: boolean) => void = () => {};
+  private fly: (r: Rect, g: number, select: boolean) => void = () => {};
   private pending = 0;
 
   constructor(private s: Structure, private layout: Layout, private tiles: Tiles) {
@@ -28,7 +22,7 @@ export class Ui {
     $("#model").innerHTML = `<b>${escape(m.ref)}</b><span>${compact(m.params)} weights</span>`;
   }
 
-  onFly(f: (r: Rect, select: boolean) => void): void { this.fly = f; }
+  onFly(f: (r: Rect, g: number, select: boolean) => void): void { this.fly = f; }
 
   /** The frames containing a map point, outermost first. */
   framesAt(x: number, y: number): Frame[] {
@@ -36,23 +30,12 @@ export class Ui {
       .sort((a, b) => a.depth - b.depth || b.w * b.h - a.w * a.h);
   }
 
-  hit(x: number, y: number): Hit | null {
-    for (const p of this.layout.placed) {
-      for (const piece of p.pieces) {
-        const [w, h] = pieceSize(p, piece);
-        if (x < piece.x || y < piece.y || x >= piece.x + w || y >= piece.y + h) continue;
-        const along = p.transpose ? x - piece.x : y - piece.y, across = p.transpose ? y - piece.y : x - piece.x;
-        const row = Math.min(piece.r1 - 1, piece.r0 + Math.floor(along / p.rowScale));
-        return { placed: p, piece, row, col: Math.min(p.cols - 1, Math.floor(across / p.colScale)) };
-      }
-    }
-    return null;
-  }
-
   /** The breadcrumb of what surrounds the centre of the screen; each part flies to that module. */
-  crumbs(view: View): void {
+  crumbs(space: Space): void {
     // Only modules that fill much of the screen: the ones you are inside.
-    const frames = this.framesAt(view.cx, view.cy).filter((f) => f.w * view.s > 0.5 * view.width || f.h * view.s > 0.5 * view.height);
+    const { x, y, g, scale } = space.focus();
+    const frames = this.framesAt(x, y).filter((f) => (f.group === g || space.mode === "2d")
+      && (f.w * scale > 0.5 * space.width || f.h * scale > 0.5 * space.height));
     const nav = $("#crumbs");
     const parts = [`<button data-i="-1">${escape(this.s.model.ref.split("/").pop()!)}</button>`,
       ...frames.map((f, i) => `<button data-i="${i}">${escape(frameName(f))}</button>`)];
@@ -61,19 +44,20 @@ export class Ui {
       nav.innerHTML = html;
       nav.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
         const i = Number(b.dataset.i);
-        this.fly(i < 0 ? this.layout.bounds : frames[i], false);
+        if (i < 0) this.fly(this.layout.bounds, -1, false);
+        else this.fly(frames[i], frames[i].group, false);
       }));
     }
   }
 
   /** The card next to the cursor: which weight, its head or neuron, its value. */
-  hover(view: View, px: number, py: number, hit: Hit | null): void {
+  hover(width: number, height: number, px: number, py: number, hit: Pick | null): void {
     const card = $("#card");
     if (!hit) { card.hidden = true; return; }
     const { placed: p, row, col } = hit;
-    const path = this.framesAt(...centre(p, hit)).filter((f) => f.kind !== "stack").map(frameName);
     const cell = cellRect(p, hit.piece, row, col);
-    const fine = Math.min(cell[2], cell[3]) * view.s >= 3; // single weights are distinguishable
+    const path = this.framesAt(cell[0] + cell[2] / 2, cell[1] + cell[3] / 2).filter((f) => f.kind !== "stack").map(frameName);
+    const fine = Math.min(cell[2], cell[3]) * hit.scale >= 3; // single weights are distinguishable
     const g = p.groups, gi = g ? Math.floor((g.axis === 0 ? row : col) / g.size) : -1;
     const value = fine ? this.tiles.value(p.tensor, row, col) : undefined;
     card.innerHTML = `
@@ -83,8 +67,8 @@ export class Ui {
       ${fine ? `<div class="val">${value === undefined ? "…" : formatValue(value)}</div>` : ""}`;
     card.hidden = false;
     const r = card.getBoundingClientRect();
-    card.style.left = `${Math.min(px + 16, view.width - r.width - 8)}px`;
-    card.style.top = `${Math.min(py + 16, view.height - r.height - 8)}px`;
+    card.style.left = `${Math.min(px + 16, width - r.width - 8)}px`;
+    card.style.top = `${Math.min(py + 16, height - r.height - 8)}px`;
     if (fine && value === undefined) this.fetchValue(p.tensor, row, col);
   }
 
@@ -128,10 +112,11 @@ export class Ui {
     }
     const match = (f: Frame) => roles.every((w) => labelOf(f.node).includes(w) || f.kind.includes(w) || f.node.path.toLowerCase().includes(w));
     const candidates = frames.filter(match).sort((a, b) => a.depth - b.depth);
-    let target: Rect | undefined = (roles.length ? candidates.find((f) => f.kind !== "stack") : candidates[0]) ?? undefined;
-    if (groupWord && target) {
+    const frame = (roles.length ? candidates.find((f) => f.kind !== "stack") : candidates[0]) ?? undefined;
+    let target: Rect | undefined = frame;
+    if (groupWord && frame) {
       const index = nums.at(-1)!;
-      const p = this.layout.placed.find((x) => x.groups?.label.startsWith(groupWord) && (x.node.path === (target as Frame).node.path || x.node.path.startsWith(`${(target as Frame).node.path}.`)));
+      const p = this.layout.placed.find((x) => x.groups?.label.startsWith(groupWord) && (x.node.path === frame.node.path || x.node.path.startsWith(`${frame.node.path}.`)));
       if (p?.groups) {
         const g = p.groups, piece = p.pieces[0];
         const [x, y] = cellRect(p, piece, g.axis === 0 ? index * g.size : 0, g.axis === 1 ? index * g.size : 0);
@@ -141,11 +126,6 @@ export class Ui {
         target = alongX ? { x, y: piece.y, w: span, h } : { x: piece.x, y, w, h: span };
       }
     }
-    if (target) this.fly(target, true);
+    if (target && frame) this.fly(target, frame.group, true);
   }
-}
-
-function centre(p: Placed, hit: Hit): [number, number] {
-  const [x, y, w, h] = cellRect(p, hit.piece, hit.row, hit.col);
-  return [x + w / 2, y + h / 2];
 }

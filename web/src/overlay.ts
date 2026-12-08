@@ -1,8 +1,10 @@
 // Lines and words over the weights, each faded in by how large its subject is on screen: module outlines and
-// names, then head and neuron boundaries, then the grid of single weights, then their values.
+// names, then head and neuron boundaries, then the grid of single weights, then their values. Outlines and names
+// are projected through the camera, so they follow the plates into the tower; the finer marks are for the map.
 
 import { type Layout, type Piece, type Placed, pieceSize } from "./layout";
 import type { Tiles } from "./tiles";
+import type { Space } from "./space";
 import type { Rect, View } from "./view";
 
 const smooth = (a: number, b: number, x: number) => {
@@ -26,7 +28,7 @@ export function formatValue(v: number): string {
 export class Overlay {
   private ctx: CanvasRenderingContext2D;
   private dpr = 1;
-  selected: Rect | null = null; // what a search found
+  selected: { rect: Rect; g: number } | null = null; // what a search found
 
   constructor(private canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.ctx = canvas.getContext("2d")!;
@@ -38,12 +40,22 @@ export class Overlay {
     this.canvas.height = Math.round(h * this.dpr);
   }
 
-  draw(view: View): void {
-    const c = this.ctx;
+  draw(space: Space): void {
+    const c = this.ctx, view = space.view;
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    c.clearRect(0, 0, view.width, view.height);
+    c.clearRect(0, 0, space.width, space.height);
     c.textBaseline = "top";
-    this.frames(view);
+    this.frames(space);
+    if (this.selected) {
+      const q = corners(space, this.selected.rect, this.selected.g);
+      if (q) {
+        c.strokeStyle = "rgba(255,255,255,0.9)";
+        c.lineWidth = 1.5;
+        polygon(c, q);
+        c.stroke();
+      }
+    }
+    if (space.mode !== "2d") return;
     for (const p of this.layout.placed) {
       p.pieces.forEach((piece) => {
         const [w, h] = pieceSize(p, piece);
@@ -52,12 +64,6 @@ export class Overlay {
         this.cells(p, piece, view);
         if (p.groups) this.groups(p, piece, view);
       });
-    }
-    if (this.selected) {
-      const [sx, sy] = view.screenOf(this.selected.x, this.selected.y);
-      c.strokeStyle = "rgba(255,255,255,0.9)";
-      c.lineWidth = 1.5;
-      c.strokeRect(sx - 1, sy - 1, this.selected.w * view.s + 2, this.selected.h * view.s + 2);
     }
   }
 
@@ -74,19 +80,24 @@ export class Overlay {
     c.globalAlpha = 1;
   }
 
-  private frames(view: View): void {
+  private frames(space: Space): void {
     const c = this.ctx;
     for (const f of this.layout.frames) {
-      const [sx, sy] = view.screenOf(f.x, f.y);
-      const sw = f.w * view.s, sh = f.h * view.s;
-      if (sx > view.width || sy > view.height || sx + sw < 0 || sy + sh < 0) continue;
+      if (f.kind === "stack") continue;
+      const q = corners(space, f, f.group);
+      if (!q) continue;
+      const xs = q.map((p) => p[0]), ys = q.map((p) => p[1]);
+      if (Math.min(...xs) > space.width || Math.min(...ys) > space.height || Math.max(...xs) < 0 || Math.max(...ys) < 0) continue;
+      const [sx, sy] = q[0];
+      const sw = Math.hypot(q[1][0] - sx, q[1][1] - sy), sh = Math.hypot(q[3][0] - sx, q[3][1] - sy);
       const matrix = ["linear", "embedding", "lm_head", "norm"].includes(f.kind);
       const big = Math.max(sw, sh);
       const outline = matrix ? 0.16 * smooth(24, 90, big) : 0.1 * smooth(16, 60, sw);
-      if (outline > 0.01 && f.kind !== "stack") {
+      if (outline > 0.01) {
         c.strokeStyle = `rgba(233,237,242,${outline})`;
         c.lineWidth = 1;
-        c.strokeRect(Math.round(sx) + 0.5, Math.round(sy) + 0.5, Math.round(sw), Math.round(sh));
+        polygon(c, q);
+        c.stroke();
       }
       // Names only where their corner is on screen; the breadcrumb names what is around you.
       if (sx < -4 || sy < -4) continue;
@@ -163,4 +174,16 @@ export class Overlay {
       }
     }
   }
+}
+
+/** Screen corners of a map rectangle of a group (clockwise from top-left), or null if any is behind the camera. */
+function corners(space: Space, r: Rect, g: number): [number, number][] | null {
+  const q = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]].map(([x, y]) => space.project(x, y, g));
+  return q.every((p) => p !== null) ? (q as [number, number][]) : null;
+}
+
+function polygon(c: CanvasRenderingContext2D, q: [number, number][]): void {
+  c.beginPath();
+  q.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y)));
+  c.closePath();
 }

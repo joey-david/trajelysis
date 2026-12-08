@@ -1,6 +1,9 @@
 // Where every tensor sits on the map, in weight units: one unit per weight, so areas match parameter counts and
 // the deepest zoom shows single weights. The y axis points down.
 //
+// For the 3D view each layer, and each part outside the layers, is a group that moves as one card: cards are
+// centred on the z axis and stacked along it in forward-pass order, embedding at the back.
+//
 // Matrices that share an axis are lined up along it. In a block, q, k and v are drawn transposed so that each
 // head is a vertical band, directly above the same head's columns of o; gate and up are transposed so that MLP
 // neuron i is one vertical line through gate, up and down. Norm gains sit beside the axis they scale.
@@ -26,6 +29,7 @@ export interface Placed {
   pieces: Piece[]; // tall tables wrap into columns
   groups?: Groups;
   tied: boolean;
+  group: number; // index into Layout.groups; -1 for none
 }
 
 export interface Frame {
@@ -37,11 +41,22 @@ export interface Frame {
   y: number;
   w: number;
   h: number;
+  group: number;
+}
+
+export interface Group {
+  path: string;
+  x: number; // its rectangle on the flat map
+  y: number;
+  w: number;
+  h: number;
+  offset: [number, number, number]; // its 3D place minus its flat place
 }
 
 export interface Layout {
   placed: Placed[];
   frames: Frame[];
+  groups: Group[];
   bounds: { x: number; y: number; w: number; h: number };
 }
 
@@ -63,6 +78,21 @@ export const labelOf = (node: ModelNode) => ROLE[leaf(node.path)] ?? (node.kind 
 export function pieceSize(p: Placed, piece: Piece): [number, number] {
   const along = (piece.r1 - piece.r0) * p.rowScale, across = p.cols * p.colScale;
   return p.transpose ? [along, across] : [across, along];
+}
+
+/** The map rectangle [x, y, w, h] of rows r0..r1 and columns c0..c1 of a piece. */
+export function regionRect(p: Placed, piece: Piece, r0: number, r1: number, c0: number, c1: number): [number, number, number, number] {
+  const along0 = (r0 - piece.r0) * p.rowScale, alongW = (r1 - r0) * p.rowScale;
+  const across0 = c0 * p.colScale, acrossW = (c1 - c0) * p.colScale;
+  return p.transpose ? [piece.x + along0, piece.y + across0, alongW, acrossW] : [piece.x + across0, piece.y + along0, acrossW, alongW];
+}
+
+/** The weight [row, col] at map point (x, y), if it falls on this piece. */
+export function cellAt(p: Placed, piece: Piece, x: number, y: number): [number, number] | null {
+  const [w, h] = pieceSize(p, piece);
+  if (x < piece.x || y < piece.y || x >= piece.x + w || y >= piece.y + h) return null;
+  const along = p.transpose ? x - piece.x : y - piece.y, across = p.transpose ? y - piece.y : x - piece.x;
+  return [Math.min(piece.r1 - 1, piece.r0 + Math.floor(along / p.rowScale)), Math.min(p.cols - 1, Math.floor(across / p.colScale))];
 }
 
 export function buildLayout(s: Structure): Layout {
@@ -90,8 +120,8 @@ export function buildLayout(s: Structure): Layout {
         const pieces: Piece[] = [];
         for (let i = 0; i < n; i++) pieces.push({ r0: i * per, r1: Math.min(rows, (i + 1) * per), x: x + i * (pw + gap), y });
         out.placed.push({ tensor: ref.tensor, node, label: labelOf(node), rows, cols, transpose, rowScale, colScale,
-          pieces, groups: node.groups, tied: ref.tied });
-        out.frames.push({ node, label: labelOf(node), kind: node.kind, depth, x, y, w: this.w, h: this.h });
+          pieces, groups: node.groups, tied: ref.tied, group: -1 });
+        out.frames.push({ node, label: labelOf(node), kind: node.kind, depth, x, y, w: this.w, h: this.h, group: -1 });
       },
     };
   };
@@ -117,7 +147,7 @@ export function buildLayout(s: Structure): Layout {
     w: inner.w + 2 * pad,
     h: inner.h + 2 * pad,
     place(x, y, out, depth) {
-      out.frames.push({ node, label: labelOf(node), kind: node.kind, depth, x, y, w: this.w, h: this.h });
+      out.frames.push({ node, label: labelOf(node), kind: node.kind, depth, x, y, w: this.w, h: this.h, group: -1 });
       inner.place(x + pad, y + pad, out, depth + 1);
     },
   });
@@ -209,8 +239,9 @@ export function buildLayout(s: Structure): Layout {
     ...others,
   ];
   const map = line(parts, "row", gap * 4);
-  const out: Layout = { placed: [], frames: [], bounds: { x: 0, y: 0, w: map.w, h: map.h } };
+  const out: Layout = { placed: [], frames: [], groups: [], bounds: { x: 0, y: 0, w: map.w, h: map.h } };
   map.place(0, 0, out, 0);
+  stackPlates(out, stack);
   // A tied output head reads the embedding table: mark it on the table rather than drawing it twice.
   if (head && head.tensors[0]?.tied) {
     const table = out.placed.find((p) => p.tensor === head.tensors[0].tensor);
@@ -219,4 +250,23 @@ export function buildLayout(s: Structure): Layout {
     if (f) f.label = "embedding = lm_head";
   }
   return out;
+}
+
+/** Make each layer, and each top-level part, a card for the 3D view: centred on the z axis, stacked back to front. */
+function stackPlates(out: Layout, stack: ModelNode | undefined): void {
+  const blocks = out.frames.filter((f) => f.kind === "block" && stack && f.node.path.startsWith(`${stack.path}.`));
+  const parts = out.frames.filter((f) => f.depth === 0 && f.kind !== "stack");
+  // Seen from the front-left, each card leaves its left part (norm and attention) visible behind the next.
+  const spacing = Math.round(0.4 * Math.max(1, ...blocks.map((f) => f.w)));
+  const plate = (f: Frame, z: number): Group =>
+    ({ path: f.node.path, x: f.x, y: f.y, w: f.w, h: f.h, offset: [-(f.x + f.w / 2), -(f.y + f.h / 2), z] });
+  const below = parts.filter((f) => f.kind === "embedding"), above = parts.filter((f) => f.kind !== "embedding");
+  out.groups = [
+    ...below.map((f, i) => plate(f, -(i + 1.5) * spacing)),
+    ...blocks.map((f, i) => plate(f, i * spacing)),
+    ...above.map((f, i) => plate(f, (blocks.length + 0.5 + i) * spacing)),
+  ];
+  const groupOf = (path: string) => out.groups.findIndex((g) => path === g.path || path.startsWith(`${g.path}.`));
+  for (const f of out.frames) f.group = groupOf(f.node.path);
+  for (const p of out.placed) p.group = groupOf(p.node.path);
 }

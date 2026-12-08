@@ -1,11 +1,13 @@
-// Drawing the map with three.js: every visible piece of every tensor gets its coarsest tile as a backdrop, then
-// tiles at the level where one texel is about one screen pixel, falling back to the parent tile while they load.
+// Drawing the weights with three.js. Each tensor's tile pyramid is walked from its coarsest tile down: a tile
+// is split where its texels would cover more than about 1.5 screen pixels, and drawn where they would not. A
+// tile still loading is stood in for by the nearest coarser tile that is here. The same walk serves the flat
+// map and the tower, since it only asks how far each tile is from the camera.
 
 import * as THREE from "three";
-import { type Layout, type Piece, type Placed, pieceSize } from "./layout";
-import { type Tiles, type Want, tileKey } from "./tiles";
+import { type Layout, type Piece, type Placed, regionRect } from "./layout";
+import type { Space } from "./space";
+import { type Tile, type Tiles, type Want, tileKey } from "./tiles";
 import { TILE, topLevel } from "./types";
-import { type View, overlaps } from "./view";
 
 const vertexShader = /* glsl */ `
   varying vec2 vUv;
@@ -40,19 +42,33 @@ const fragmentShader = /* glsl */ `
     gl_FragColor = vec4(mix(bg, hue, lum), 1.0);
   }`;
 
+interface Source {
+  key: string;
+  tile: Tile;
+  level: number;
+  ty: number;
+  tx: number;
+}
+
 interface Quad {
   mesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
   frame: number;
 }
 
+const CHILDREN = [[0, 0], [0, 1], [1, 0], [1, 1]];
+
 export class MapScene {
   readonly renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  readonly camera = new THREE.PerspectiveCamera(30, 1, 1, 10);
   private geometry = new THREE.PlaneGeometry(1, 1);
   private quads = new Map<string, Quad>();
   private frame = 0;
+  private frustum = new THREE.Frustum();
+  private box = new THREE.Box3();
+  private matrix = new THREE.Matrix4();
+  private want: Want[] = [];
+  private focal = 1;
 
   constructor(canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" });
@@ -62,20 +78,20 @@ export class MapScene {
 
   resize(w: number, h: number): void {
     this.renderer.setSize(w, h, false);
-    this.camera.aspect = w / h;
   }
 
   /** Decide which tiles are drawn, ask for missing ones, and render. */
-  draw(view: View): void {
+  draw(space: Space): void {
     this.frame++;
     this.tiles.frame = this.frame;
-    const want: Want[] = [];
-    const seen = view.visible(0.1);
+    const cam = space.camera;
+    cam.updateMatrixWorld();
+    this.frustum.setFromProjectionMatrix(this.matrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
+    this.focal = space.height / 2 / Math.tan((cam.fov * Math.PI) / 360);
+    this.want = [];
     for (const p of this.layout.placed) {
-      p.pieces.forEach((piece, i) => {
-        const [w, h] = pieceSize(p, piece);
-        if (overlaps(seen, { x: piece.x, y: piece.y, w, h })) this.piece(p, piece, i, view, want);
-      });
+      const top = topLevel(p.rows, p.cols), offset = space.offset(p.group);
+      p.pieces.forEach((piece, i) => this.visit(cam, offset, p, piece, i, top, 0, 0, null));
     }
     for (const [key, q] of this.quads) {
       if (q.frame !== this.frame) {
@@ -84,104 +100,59 @@ export class MapScene {
         this.quads.delete(key);
       }
     }
-    this.tiles.want(want);
-    this.place(view);
-    this.renderer.render(this.scene, this.camera);
+    this.tiles.want(this.want);
+    this.renderer.render(this.scene, cam);
   }
 
-  private piece(p: Placed, piece: Piece, index: number, view: View, want: Want[]): void {
-    const top = topLevel(p.rows, p.cols);
-    const cx = view.cx, cy = view.cy;
-    const ask = (level: number, y: number, x: number, bias: number) => {
-      // Rough screen distance of the tile from the centre, so the middle of the screen fills in first.
-      const span = TILE * 2 ** level;
-      const [qx, qy] = this.rect(p, piece, y * span, x * span, span);
-      want.push({ tensor: p.tensor, level, y, x, priority: bias + Math.hypot(qx - cx, qy - cy) * view.s });
-    };
-    // The whole tensor in one coarse tile, always underneath.
-    if (!this.show(p, piece, index, top, 0, 0, 0)) ask(top, 0, 0, -1e9);
-    // The level where a texel is about one pixel along the more compressed axis.
-    const perPixel = 1 / (view.s * (p.rows === 1 ? p.colScale : Math.min(p.rowScale, p.colScale)));
-    const level = Math.max(0, Math.min(top, Math.floor(Math.log2(Math.max(perPixel, 1e-9)))));
-    if (level >= top) return;
+  private visit(cam: THREE.Camera, o: number[], p: Placed, piece: Piece, index: number, level: number, ty: number, tx: number, fallback: Source | null): void {
     const span = TILE * 2 ** level;
-    const [r0, r1, c0, c1] = this.visibleRange(p, piece, view);
-    for (let ty = Math.floor(r0 / span); ty <= Math.floor((r1 - 1) / span); ty++) {
-      for (let tx = Math.floor(c0 / span); tx <= Math.floor((c1 - 1) / span); tx++) {
-        if (this.show(p, piece, index, level, ty, tx, top - level + 2)) continue;
-        ask(level, ty, tx, 0);
-        // Meanwhile, the parent tile if it is here.
-        if (level + 1 < top) this.show(p, piece, index, level + 1, ty >> 1, tx >> 1, top - level + 1);
-      }
+    const r0 = Math.max(ty * span, piece.r0), r1 = Math.min((ty + 1) * span, piece.r1);
+    const c0 = tx * span, c1 = Math.min((tx + 1) * span, p.cols);
+    if (r1 <= r0 || c1 <= c0) return;
+    const rect = regionRect(p, piece, r0, r1, c0, c1);
+    const [x, y, w, h] = rect;
+    this.box.min.set(x + o[0], -(y + h + o[1]), o[2]);
+    this.box.max.set(x + w + o[0], -(y + o[1]), o[2]);
+    if (!this.frustum.intersectsBox(this.box)) return;
+    const key = tileKey(p.tensor, level, ty, tx);
+    const tile = this.tiles.get(key);
+    const src = tile ? { key, tile, level, ty, tx } : fallback;
+    const dist = Math.max(this.box.distanceToPoint(cam.position), 1e-9);
+    const finer = level > 0 && (2 ** level * this.focal) / dist > 1.5; // a texel is 2^level weights wide
+    // Ask for tiles that will be drawn, and for coarse ones while nothing at all covers this region.
+    if (!tile && (!finer || !src)) this.want.push({ tensor: p.tensor, level, y: ty, x: tx, priority: -level * 1e12 + dist });
+    if (finer) {
+      for (const [dy, dx] of CHILDREN) this.visit(cam, o, p, piece, index, level - 1, 2 * ty + dy, 2 * tx + dx, src);
+    } else if (src) {
+      this.quad(p, index, rect, [r0, r1, c0, c1], src, o);
     }
   }
 
-  /** The rows and columns of a piece that are on screen. */
-  private visibleRange(p: Placed, piece: Piece, view: View): [number, number, number, number] {
-    const v = view.visible(0.05);
-    const [ax0, ax1] = [(v.x - piece.x), (v.x + v.w - piece.x)];
-    const [ay0, ay1] = [(v.y - piece.y), (v.y + v.h - piece.y)];
-    const [along0, along1, across0, across1] = p.transpose ? [ax0, ax1, ay0, ay1] : [ay0, ay1, ax0, ax1];
-    const r0 = Math.max(piece.r0, piece.r0 + Math.floor(along0 / p.rowScale));
-    const r1 = Math.min(piece.r1, piece.r0 + Math.ceil(along1 / p.rowScale));
-    const c0 = Math.max(0, Math.floor(across0 / p.colScale)), c1 = Math.min(p.cols, Math.ceil(across1 / p.colScale));
-    return [r0, Math.max(r1, r0 + 1), c0, Math.max(c1, c0 + 1)];
-  }
-
-  /** Centre on the map of the block of rows and columns starting at (row, col). */
-  private rect(p: Placed, piece: Piece, row: number, col: number, span: number): [number, number] {
-    const along = (Math.max(row, piece.r0) - piece.r0 + span / 2) * p.rowScale, across = (col + span / 2) * p.colScale;
-    return p.transpose ? [piece.x + along, piece.y + across] : [piece.x + across, piece.y + along];
-  }
-
-  /** Draw one tile over one piece if its texture is here; false if it is not. */
-  private show(p: Placed, piece: Piece, index: number, level: number, ty: number, tx: number, order: number): boolean {
-    const key = tileKey(p.tensor, level, ty, tx);
-    const tile = this.tiles.get(key);
-    if (!tile) return false;
-    const quadKey = `${key}#${index}`;
-    let q = this.quads.get(quadKey);
+  /** Draw rows r0..r1, columns c0..c1 of a piece with a source tile's texture. */
+  private quad(p: Placed, index: number, [x, y, w, h]: number[], [r0, r1, c0, c1]: number[], src: Source, o: number[]): void {
+    const key = `${src.key}>${index}:${r0},${r1},${c0},${c1}`;
+    let q = this.quads.get(key);
     if (!q) {
-      const span = TILE * 2 ** level;
-      const rr0 = Math.max(ty * span, piece.r0), rr1 = Math.min((ty + 1) * span, piece.r1, p.rows);
-      const c0 = tx * span, c1 = Math.min((tx + 1) * span, p.cols);
-      if (rr1 <= rr0 || c1 <= c0) return true;
-      const along0 = (rr0 - piece.r0) * p.rowScale, alongW = (rr1 - rr0) * p.rowScale;
-      const across0 = c0 * p.colScale, acrossW = (c1 - c0) * p.colScale;
-      const [x, y, w, h] = p.transpose ? [piece.x + along0, piece.y + across0, alongW, acrossW] : [piece.x + across0, piece.y + along0, acrossW, alongW];
+      const span = TILE * 2 ** src.level, y0 = src.ty * span, x0 = src.tx * span;
       const material = new THREE.ShaderMaterial({
-        vertexShader, fragmentShader, depthTest: false, depthWrite: false,
+        vertexShader, fragmentShader, side: THREE.DoubleSide,
         uniforms: {
-          tex: { value: tile.tex },
-          uvRect: { value: new THREE.Vector4((c0 - tx * span) / span, (rr0 - ty * span) / span, (c1 - tx * span) / span, (rr1 - ty * span) / span) },
+          tex: { value: src.tile.tex },
+          uvRect: { value: new THREE.Vector4((c0 - x0) / span, (r0 - y0) / span, (c1 - x0) / span, (r1 - y0) / span) },
           transposed: { value: p.transpose ? 1 : 0 },
-          ref: { value: this.tiles.rms.get(p.tensor) ?? 1 },
-          level: { value: level },
+          ref: { value: 1 },
+          level: { value: src.level },
         },
       });
       const mesh = new THREE.Mesh(this.geometry, material);
-      mesh.position.set(x + w / 2, -(y + h / 2), 0);
       mesh.scale.set(w, h, 1);
-      mesh.renderOrder = order;
       mesh.frustumCulled = false;
       this.scene.add(mesh);
       q = { mesh, material, frame: this.frame };
-      this.quads.set(quadKey, q);
+      this.quads.set(key, q);
     }
     q.frame = this.frame;
-    q.material.uniforms.tex.value = tile.tex;
+    q.mesh.position.set(x + w / 2 + o[0], -(y + h / 2 + o[1]), o[2]);
     q.material.uniforms.ref.value = this.tiles.rms.get(p.tensor) ?? 1;
-    return true;
-  }
-
-  /** Point the camera straight down at the view's centre, at the height that gives its zoom. */
-  private place(view: View): void {
-    const half = Math.tan((this.camera.fov * Math.PI) / 360);
-    const dist = view.height / 2 / (view.s * half);
-    this.camera.position.set(view.cx, -view.cy, dist);
-    this.camera.near = dist * 0.1;
-    this.camera.far = dist * 10;
-    this.camera.lookAt(view.cx, -view.cy, 0);
-    this.camera.updateProjectionMatrix();
   }
 }

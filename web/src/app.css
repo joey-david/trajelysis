@@ -46,6 +46,13 @@ header > * { pointer-events: auto; }
 #crumbs button:hover { background: var(--line); color: var(--ink); }
 #crumbs i { color: rgba(233, 237, 242, 0.25); font-style: normal; }
 
+#mode { display: flex; padding: 2px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+#mode button {
+  background: none; border: 0; border-radius: 4px; padding: 4px 10px;
+  color: var(--muted); font: inherit; cursor: pointer;
+}
+#mode button.on { background: var(--line); color: var(--ink); }
+
 #search {
   width: 210px; padding: 6px 10px;
   background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
