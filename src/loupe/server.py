@@ -8,6 +8,8 @@ MCP server share.
 from __future__ import annotations
 
 import base64
+import json
+import math
 import threading
 from pathlib import Path
 
@@ -17,6 +19,7 @@ from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from loupe.session import Session
+from loupe.tiles import TILE
 from loupe.tools import TOOLS, Context, call, guide
 
 STATIC = Path(__file__).parent / "static"
@@ -44,13 +47,35 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
     def get_structure() -> dict:
         return ctx.session.structure
 
-    @app.get("/api/tile")
-    def get_tile(t: str, l: int, y: int, x: int, p: float = 0.0) -> Response:  # noqa: E741
-        known(t)
-        data = ctx.session.store.tile(t, l, y, x, p)
+    def cropped(t: str, l: int, y: int, x: int) -> np.ndarray | None:  # noqa: E741
+        """A ready tile cut to the texels the tensor fills: a small tensor seen whole is one texel, not 256 x 256."""
+        store = ctx.session.store
+        data = store.tile(t, l, y, x)
         if data is None:
-            return Response(status_code=202)
-        return Response(data, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
+            return None
+        l = max(0, min(l, store.top(t)))  # noqa: E741
+        rows, cols = store.shape(t)
+        h, w = (min(TILE, math.ceil((n - i * TILE * 2 ** l) / 2 ** l)) for n, i in ((rows, y), (cols, x)))
+        return np.frombuffer(data, np.float16).reshape(TILE, TILE, 2)[:h, :w]
+
+    @app.post("/api/tiles")
+    def post_tiles(items: list[list] = Body()) -> Response:
+        """Several ready tiles, [tensor, level, y, x] each, in one reply: a little-endian uint32 giving the length
+        of a JSON list of [h, w] per tile (null if not ready), that list, then the tiles' float16 texels in order.
+        One reply for many tiles keeps the page from waiting a frame per tile."""
+        tiles = [cropped(t, int(l), int(y), int(x)) if t in ctx.session.structure["tensors"] else None for t, l, y, x in items[:256]]  # noqa: E741
+        head = json.dumps([list(a.shape[:2]) if a is not None else None for a in tiles]).encode()
+        body = b"".join(a.tobytes() for a in tiles if a is not None)
+        return Response(len(head).to_bytes(4, "little") + head + body, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/want")
+    def post_want(items: list[list] = Body()) -> list[int]:
+        """The tiles the page is missing, as [tensor, level, y, x, priority], most wanted first. Queues the ones not
+        ready and returns the indices of those ready to fetch. The page asks again while any are missing; jobs not
+        asked for again within a few seconds are dropped."""
+        store, names = ctx.session.store, ctx.session.structure["tensors"]
+        return [i for i, (t, l, y, x, p) in enumerate(items) if t in names and store.servable(t, int(l), int(y), int(x), float(p))]  # noqa: E741
 
     @app.get("/api/value")
     def get_value(t: str, i: int, j: int):
@@ -73,13 +98,24 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
         return ctx.session.state()
 
     @app.get("/api/activations")
-    def get_activations() -> dict:
-        """MLP neuron outputs at the last token of the latest run, layer by layer, as base64 float16."""
-        acts = ctx.session.live.activations()
-        if not acts:
+    def get_activations(role: str = "down") -> dict:
+        """At the last token of the latest run, layer by layer, as base64 float16: each MLP neuron's output (role
+        "down"), or the size (L2 norm) of each attention head's output (role "o")."""
+        acts = ctx.session.live.activations(role)
+        if not acts or not acts["values"]:
             return {"layers": 0}
-        a = np.stack([v.numpy() for v in acts["values"]]).astype(np.float16)
-        return {"layers": a.shape[0], "neurons": a.shape[1], "data": base64.b64encode(a.tobytes()).decode()}
+        a = np.stack([v.numpy() for v in acts["values"]])
+        if role == "o":
+            a = np.linalg.norm(a.reshape(a.shape[0], -1, ctx.session.head_dim), axis=-1)
+        return {"layers": a.shape[0], "neurons": a.shape[1], "paths": acts["layers"], "prompt": ctx.session.live.last["prompt"],
+                "data": base64.b64encode(a.astype(np.float16).tobytes()).decode()}
+
+    @app.get("/api/answer")
+    def get_answer() -> dict:
+        """The stepped answer in full for the page: tokens, the stop it is paused at, and the current pass's
+        lens readings, head sizes, attention weights and neuron outputs (base64 float16)."""
+        st = ctx.session.stepper
+        return st.state() if st.thread else {"event": None}
 
     @app.get("/api/tools")
     def list_tools() -> list:

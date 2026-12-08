@@ -1,13 +1,14 @@
 // Calls to the server's tool API, and the shared state every call returns.
 
 export interface Edit {
-  kind: "weights" | "activation" | "skip";
+  kind: "weights" | "activation" | "layers";
   label: string;
   target: string; // tensor name (weights) or module path
   op: string;
   value: number;
   rows?: [number, number];
   cols?: [number, number];
+  order?: number[]; // layers: the original layers, in the order they now run
 }
 
 export interface State {
@@ -15,6 +16,7 @@ export interface State {
   live: { state: "idle" | "loading" | "ready" | "error"; device: string; error: string | null };
   edits: Edit[];
   versions: Record<string, number>;
+  run: { n: number; prompt: string } | null; // the latest prompt run, whose activations light the map
 }
 
 const listeners: ((s: State) => void)[] = [];

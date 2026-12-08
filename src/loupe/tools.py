@@ -69,13 +69,14 @@ def describe_model(ctx: Context) -> dict:
     first = s.layers[0] if s.layers else {}
     return {
         "model": s.ref, "architecture": s.structure["model"]["arch"], "parameters": s.structure["model"]["params"],
-        "layers": len(s.layers), "hidden_size": c.get("hidden_size"), "mlp_neurons_per_layer": c.get("intermediate_size"),
+        "layers": len(s.layers), "hidden_size": c.get("hidden_size"), "mlp_neurons_per_layer": s.neurons,
         "attention_heads": c.get("num_attention_heads"), "kv_heads": c.get("num_key_value_heads"), "head_dim": s.head_dim,
         "vocab_size": c.get("vocab_size"), "tied_embeddings": c.get("tie_word_embeddings"),
         "layer_modules_example": first, "live": s.live.status(),
-        "notes": "Weights are drawn as matrices [out_features, in_features]. MLP neuron i of a layer is row i of "
-                 "gate_proj and up_proj and column i of down_proj. Head h is rows h*head_dim..(h+1)*head_dim of q_proj "
-                 "and the same columns of o_proj.",
+        "notes": "layer_modules_example names each layer's projections by role (q k v or fused qkv, o, gate up or "
+                 "fused gate_up, down). MLP neuron i is output i of gate and up and input i of down; head h is outputs "
+                 "h*head_dim..(h+1)*head_dim of q and the same inputs of o. Checkpoint tensors keep their stored layout: "
+                 "nn.Linear weights are [out, in], GPT-2's Conv1D weights [in, out].",
     }
 
 
@@ -92,7 +93,7 @@ def edit_weights(ctx: Context, tensor: str, rows: list[int], cols: list[int], op
 def edit_neurons(ctx: Context, layer: int, neurons: list[int], op: str, value: float) -> list:
     """One activation edit per run of consecutive neurons."""
     s = ctx.session
-    module = f"{s.layer(layer)['mlp']}.down_proj"
+    module = s.layer(layer, "down")
     out = []
     for a, b in runs(neurons):
         name = f"neuron {a}" if b == a + 1 else f"neurons {a}–{b - 1}"
@@ -103,7 +104,7 @@ def edit_neurons(ctx: Context, layer: int, neurons: list[int], op: str, value: f
 
 def edit_heads(ctx: Context, layer: int, heads: list[int], op: str, value: float) -> list:
     s = ctx.session
-    module = f"{s.layer(layer)['attention']}.o_proj"
+    module = s.layer(layer, "o")
     out = []
     for a, b in runs(heads):
         name = f"head {a}" if b == a + 1 else f"heads {a}–{b - 1}"
@@ -112,9 +113,43 @@ def edit_heads(ctx: Context, layer: int, heads: list[int], op: str, value: float
     return out
 
 
-def skip_layers(ctx: Context, layers: list[int]) -> list:
+def skip_layers(ctx: Context, layers: list[int]) -> dict:
     s = ctx.session
-    return [s.live.skip(s.layer(i)["path"], f"skip layer {i}").public() for i in sorted(set(layers))]
+    s.live.wait()
+    gone = sorted(set(layers))
+    for i in gone:
+        s.layer(i)
+    order = [i for i in s.live.pending or s.live.order if i not in gone]
+    name = f"layer {gone[0]}" if len(gone) == 1 else f"layers {', '.join(map(str, gone))}"
+    return s.live.set_order(order, f"skip {name}").public()
+
+
+def set_layer_order(ctx: Context, order: list[int]) -> dict:
+    """Run the original layers in any order: leave some out, repeat or swap them."""
+    return ctx.session.live.set_order(order, f"layer order {' '.join(map(str, order))}").public()
+
+
+def merge_kv_heads(ctx: Context, groups: int, layers: list[int] | None = None) -> list:
+    """Average each layer's key and value heads in groups, so `groups` distinct kv heads remain (1 is multi-query
+    attention). Each head keeps its slot, so the model's shape is unchanged."""
+    s = ctx.session
+    out = []
+    for i in layers if layers is not None else range(len(s.layers)):
+        layer = s.layer(i)
+        if "k" not in layer or "v" not in layer:
+            raise ValueError(f"layer {i} has no separate k and v projections")
+        for role in ("k", "v"):
+            tensor = s.tensor_of(layer[role])
+            s.live.wait()
+            w = s.live.matrix(tensor)  # [out, in]: separate k and v projections are nn.Linear
+            heads = w.shape[0] // s.head_dim
+            if groups < 1 or heads % groups:
+                raise ValueError(f"groups must divide the {heads} kv heads")
+            h = w.float().view(groups, heads // groups, s.head_dim, -1)
+            merged = h.mean(1, keepdim=True).expand_as(h).reshape(w.shape)
+            out.append(s.edit_weights(tensor, [0, w.shape[0]], [0, w.shape[1]], "replace", merged,
+                                      f"merge layer {i} {role} heads into {groups}").public())
+    return out
 
 
 def undo(ctx: Context, steps: int = 1) -> list:
@@ -139,15 +174,17 @@ def top_neurons(ctx: Context, layer: int, k: int = 20, by: str = "activation") -
     """The k neurons of a layer with the largest |activation| at the last token of the latest run, or the
     largest down_proj column norm."""
     s = ctx.session
-    mlp = s.layer(layer)["mlp"]
+    down = s.layer(layer, "down")
     if by == "activation":
         acts = s.live.activations()
         if not acts:
             raise ValueError("no run yet: call run first")
-        v = acts["values"][acts["layers"].index(f"{mlp}.down_proj")].numpy()
+        if down not in acts["layers"]:
+            raise ValueError(f"layer {layer} did not run in the latest run")
+        v = acts["values"][acts["layers"].index(down)].numpy()
     elif by == "down_norm":
         s.live.wait()
-        v = s.live.model.get_submodule(f"{mlp}.down_proj").weight.float().norm(dim=0).cpu().numpy()
+        v = s.live.linear(down).float().norm(dim=0).cpu().numpy()
     else:
         raise ValueError("by must be 'activation' or 'down_norm'")
     order = np.argsort(-np.abs(v))[:k]
@@ -156,7 +193,8 @@ def top_neurons(ctx: Context, layer: int, k: int = 20, by: str = "activation") -
 
 def neuron_info(ctx: Context, layer: int, neuron: int) -> dict:
     s = ctx.session
-    return {"layer": layer, "neuron": neuron, **s.live.neuron(s.layer(layer)["mlp"], neuron)}
+    s.layer(layer, "down")
+    return {"layer": layer, "neuron": neuron, **s.live.neuron(s.layer(layer), neuron)}
 
 
 def export(ctx: Context, name: str = "") -> dict:
@@ -168,6 +206,31 @@ def export(ctx: Context, name: str = "") -> dict:
         n += 1
         folder = EXPORTS / f"{stem}-{n}"
     return {"folder": str(s.live.export(folder))}
+
+
+def summary(ctx: Context, state: dict) -> dict:
+    """What an agent needs from the stepper's state: where it is paused, the answer so far, what it would say."""
+    s = ctx.session.stepper
+    e, r = state["event"], state["record"]
+    where = {"embedding": "before layer 0", "heads": "layer {}: heads computed, before the output projection",
+             "attention": "layer {}: after attention", "neurons": "layer {}: neurons computed, before the down projection",
+             "layer": "after layer {}", "token": "pass done", "done": "answer finished"}[e["kind"]].format(e["layer"])
+    lens = next((x for x in reversed(r["lens"]) if x["top"]), None) if r else None
+    return {"paused_at": where, "event": e, "pass": state["pass"],
+            "answer_so_far": ctx.session.live.tokenizer.decode(s.ids[s.prompt:], skip_special_tokens=True),
+            "would_say_now": lens["top"] if lens else None, "chosen_token": r.get("token") if r else None}
+
+
+def start_answer(ctx: Context, messages: list[dict], tokens: int = 64, template: bool = True) -> dict:
+    return summary(ctx, ctx.session.stepper.start(messages, max(1, min(tokens, 512)), template))
+
+
+def step(ctx: Context, until: str = "op") -> dict:
+    return summary(ctx, ctx.session.stepper.step(until))
+
+
+def poke(ctx: Context, units: list[int], op: str, value: float) -> dict:
+    return summary(ctx, ctx.session.stepper.poke(units, op, value))
 
 
 def search_models(ctx: Context, query: str = "", limit: int = 20) -> list:
@@ -200,6 +263,10 @@ TOOLS = {t.name: t for t in [
     Tool("edit_heads", "Scale (value 0 silences) or clamp the outputs of attention heads of a layer, before the output projection.",
          obj(["layer", "heads", "op", "value"], layer=INT, heads=INTS, op={"enum": ["scale", "clamp"]}, value=NUM), edit_heads),
     Tool("skip_layers", "Skip whole layers: each passes its input straight on.", obj(["layers"], layers=INTS), skip_layers),
+    Tool("set_layer_order", "Run the model's original layers in this order, e.g. [0, 1, 1, 2, 3] repeats layer 1 and "
+         "[0, 2, 1, 3] swaps two. Replaces any earlier skip or order.", obj(["order"], order=INTS), set_layer_order),
+    Tool("merge_kv_heads", "Average key and value heads in groups so `groups` distinct kv heads remain per layer (1 makes "
+         "multi-query attention); all layers unless `layers` is given.", obj(["groups"], groups=INT, layers=INTS), merge_kv_heads),
     Tool("undo", "Undo the last edits, most recent first.", obj(steps=INT), undo),
     Tool("list_edits", "The edits in force, oldest first.", obj(), list_edits),
     Tool("run", "Run a prompt: next-token probabilities before and after the edits, KL(before||after) in nats, and greedy "
@@ -209,6 +276,14 @@ TOOLS = {t.name: t for t in [
          "that write the largest output ('down_norm').", obj(["layer"], layer=INT, k=INT, by={"enum": ["activation", "down_norm"]}), top_neurons),
     Tool("neuron_info", "One MLP neuron: tokens it promotes and suppresses (its output read through the unembedding), weight "
          "norms, and its activation at each token of the latest run.", obj(["layer", "neuron"], layer=INT, neuron=INT), neuron_info),
+    Tool("start_answer", "Start answering a conversation ([{role, content}], formatted by the model's chat template unless "
+         "template is false) one step at a time; pauses before layer 0 of the first pass. The user watches it on the map.",
+         obj(["messages"], messages={"type": "array", "items": {"type": "object"}}, tokens=INT, template={"type": "boolean"}), start_answer),
+    Tool("step", "Run the answer on to the next stop: 'op' (heads computed, after attention, neurons computed, after the "
+         "layer), 'sublayer', 'layer', 'token' (one whole pass) or 'answer' (to the end). Edits made while paused act "
+         "on what runs next.", obj(until={"enum": ["op", "sublayer", "layer", "token", "answer"]}), step),
+    Tool("poke", "While paused at heads or neurons, scale or set some of them for this pass only (units are head or "
+         "neuron indices).", obj(["units", "op", "value"], units=INTS, op={"enum": ["scale", "set"]}, value=NUM), poke),
     Tool("export", "Save the edited model as a transformers folder under ~/loupe-exports.", obj(name=STR), export),
     Tool("search_models", "Search the Hugging Face hub for text-generation models.", obj(query=STR, limit=INT), search_models),
     Tool("open_model", "Open another model by hub id or local folder; drops all edits.", obj(["model"], model=STR), open_model),
@@ -255,9 +330,16 @@ calls in one request, in order, stopping at the first error:
 
 ## How to work
 
-- A neuron is an MLP unit: neuron i of a layer is row i of gate_proj and up_proj and column i of down_proj.
-  Single neurons are redundant; expect small effects (KL around 0.001) unless you edit many or strong ones.
-- `run` a prompt before `top_neurons` or `neuron_info`: they read the activations of the latest run.
+- A neuron is an MLP unit: output i of the layer's gate and up projections and input i of its down projection
+  (`describe_model` names them for this model). Single neurons are redundant; expect small effects (KL around
+  0.001) unless you edit many or strong ones.
+- `run` a prompt before `top_neurons` or `neuron_info`: they read the activations of the latest run. Each run also
+  lights the neurons and heads that fired on the user's map, so run the prompt you are studying.
+- Layer edits (`skip_layers`, `set_layer_order`) replace one another; the latest order is the one in force.
+- In a mixture of experts, the experts are view-only; attention, norms and layers can be edited.
+- `start_answer` and `step` answer a conversation one step at a time while the user watches it move through the
+  map. While it is paused, any edit acts on what runs next; `poke` changes the paused pass only. Use them when
+  the user wants to see or steer how an answer forms; `run` is quicker for before/after comparisons.
 - Report what changed with the numbers from `run` (probabilities of the top tokens, KL, the continuations).
 - Do not `open_model` or `export` unless the user asks: opening drops all edits, exporting writes to disk.
 - The first `run` loads the model and can take half a minute.

@@ -66,14 +66,30 @@ interface Box {
   place(x: number, y: number, out: Layout, depth: number): void;
 }
 
-const ROLE: Record<string, string> = {
-  q_proj: "q", k_proj: "k", v_proj: "v", o_proj: "o", gate_proj: "gate", up_proj: "up", down_proj: "down",
-  input_layernorm: "norm", post_attention_layernorm: "norm", q_norm: "q norm", k_norm: "k norm",
-  embed_tokens: "embedding", lm_head: "lm_head", self_attn: "attention", mlp: "mlp",
+const NAME: Record<string, string> = {
+  q_norm: "q norm", k_norm: "k norm", embed_tokens: "embedding", wte: "embedding", wpe: "positions",
+  embed_positions: "positions", lm_head: "lm_head", gate_up: "gate up", experts: "experts",
 };
+// The norms that come before attention in a layer; the others sit between attention and the MLP.
+const FIRST_NORMS = new Set(["input_layernorm", "ln_1", "attention_norm", "ln_attn", "norm1"]);
 
 const leaf = (path: string) => path.slice(path.lastIndexOf(".") + 1);
-export const labelOf = (node: ModelNode) => ROLE[leaf(node.path)] ?? (node.kind === "block" ? node.name : leaf(node.path) || node.name);
+export const labelOf = (node: ModelNode) => {
+  if (node.role) return NAME[node.role] ?? node.role;
+  if (node.kind === "block") return node.name;
+  if (node.kind === "norm" && !NAME[leaf(node.path)]) return "norm";
+  const expert = node.path.match(/experts\.(\d+)$/);
+  if (expert) return `expert ${expert[1]}`;
+  if (node.kind === "attention" || node.kind === "mlp") return node.kind;
+  return NAME[leaf(node.path)] ?? (leaf(node.path) || node.name);
+};
+
+// Heads and neurons run along x and the hidden axis down y: a matrix that reads the hidden state has it on its
+// input side, one that writes it back on its output side.
+const transposed = (n: ModelNode) => {
+  const hidden = n.role === "o" || n.role === "down" ? 1 - n.in_axis! : n.in_axis!;
+  return hidden === 1;
+};
 
 export function pieceSize(p: Placed, piece: Piece): [number, number] {
   const along = (piece.r1 - piece.r0) * p.rowScale, across = p.cols * p.colScale;
@@ -153,6 +169,8 @@ export function buildLayout(s: Structure): Layout {
   });
 
   const child = (node: ModelNode, name: string) => node.children.find((c) => leaf(c.path) === name);
+  const byRole = (node: ModelNode, role: string) => node.children.find((c) => c.role === role);
+  const oriented = (n: ModelNode | undefined) => (n ? matrix(n, { transpose: transposed(n) }) : null);
 
   // Shift a box down, so a norm strip starts level with the matrix inside the next frame.
   const inset = (box: Box | null, top: number): Box | null => box && {
@@ -171,32 +189,54 @@ export function buildLayout(s: Structure): Layout {
   };
 
   const attention = (node: ModelNode): Box | null => {
-    const [q, k, v, o] = ["q_proj", "k_proj", "v_proj", "o_proj"].map((n) => child(node, n));
-    if (!q || !k || !v || !o) return generic(node);
+    const [q, k, v, qkv, o] = ["q", "k", "v", "qkv", "o"].map((r) => byRole(node, r));
+    if (!o || !(qkv || (q && k && v))) return generic(node);
     // q and k norms scale each head's dimensions; they sit beside k and v, out of the way of the hidden axis.
     const norms = ["q_norm", "k_norm"].map((n) => child(node, n)).filter((n): n is ModelNode => !!n).map((n) => matrix(n));
-    return framed(node, line([
-      matrix(q, { transpose: true }),
-      line([matrix(k, { transpose: true }), matrix(v, { transpose: true }), norms.length ? line(norms, "col") : null], "row"),
-      matrix(o),
-    ], "col"));
+    // A fused q k v matrix starts with q, so its first heads lie over the same heads of o.
+    const reads = qkv ? [oriented(qkv), norms.length ? line(norms, "col") : null]
+      : [oriented(q), line([oriented(k), oriented(v), norms.length ? line(norms, "col") : null], "row")];
+    return framed(node, line([...reads, oriented(o)], "col"));
+  };
+
+  // Boxes in rows, as many per row as makes the whole about square.
+  const squared = (boxes: Box[]): Box => {
+    const bw = Math.max(...boxes.map((b) => b.w)), bh = Math.max(...boxes.map((b) => b.h));
+    let per = 1;
+    for (let c = 1; c <= boxes.length; c++) {
+      const err = (k: number) => Math.abs(Math.log((k * bw) / (Math.ceil(boxes.length / k) * bh)));
+      if (err(c) < err(per)) per = c;
+    }
+    const rows: Box[] = [];
+    for (let i = 0; i < boxes.length; i += per) rows.push(line(boxes.slice(i, i + per), "row"));
+    return line(rows, "col");
   };
 
   const mlp = (node: ModelNode): Box | null => {
-    const [g, u, d] = ["gate_proj", "up_proj", "down_proj"].map((n) => child(node, n));
-    if (!g || !u || !d) return generic(node);
-    return framed(node, line([matrix(g, { transpose: true }), matrix(u, { transpose: true }), matrix(d)], "col"));
+    // A mixture of experts: the router, any shared expert, then every expert laid out as its own MLP.
+    const experts = node.children.find((c) => c.kind === "experts");
+    if (experts) {
+      const router = byRole(node, "router");
+      const rest = node.children.filter((c) => c !== experts && c !== router).map((c) => (c.kind === "mlp" ? mlp(c) : generic(c)));
+      const each = experts.children.map((e) => mlp(e)).filter((b): b is Box => b !== null);
+      return framed(node, line([oriented(router), ...rest, each.length ? framed(experts, squared(each)) : null], "col"));
+    }
+    const d = byRole(node, "down");
+    const reads = ["gate", "up", "gate_up"].map((r) => byRole(node, r)).filter((n): n is ModelNode => !!n);
+    if (!d || !reads.length) return generic(node);
+    return framed(node, line([...reads.map(oriented), oriented(d)], "col"));
   };
 
   const block = (node: ModelNode): Box | null => {
     const attn = node.children.find((c) => c.kind === "attention");
     const ff = node.children.find((c) => c.kind === "mlp");
     if (!attn || !ff) return generic(node);
-    const norm = (name: string) => {
-      const n = child(node, name);
-      return n ? inset(matrix(n, { transpose: true }), gap) : null; // a vertical strip level with the axis it scales
-    };
-    return framed(node, line([norm("input_layernorm"), attention(attn), norm("post_attention_layernorm"), mlp(ff)], "row"));
+    // Norm gains are vertical strips level with the hidden axis they scale.
+    const strip = (n: ModelNode) => inset(matrix(n, { transpose: true }), gap);
+    const norms = node.children.filter((c) => c.kind === "norm");
+    const first = norms.filter((n) => FIRST_NORMS.has(leaf(n.path))), rest = norms.filter((n) => !first.includes(n));
+    const column = (ns: ModelNode[]) => (ns.length ? line(ns.map(strip), "row", gap / 2) : null);
+    return framed(node, line([column(first), attention(attn), column(rest), mlp(ff)], "row"));
   };
 
   /* ---------- the whole model ---------- */
@@ -210,8 +250,9 @@ export function buildLayout(s: Structure): Layout {
   const embed = all.find((n) => n.kind === "embedding" && !inStack(n));
   const head = all.find((n) => n.kind === "lm_head");
   const finalNorm = all.find((n) => n.kind === "norm" && !inStack(n));
+  const positions = all.filter((n) => n.kind === "embedding" && n !== embed && !inStack(n)); // GPT-2's wpe
   const others = s.root.children.flatMap((c) => (c.kind === "module" ? c.children : [c]))
-    .filter((n) => n !== stack && n !== embed && n !== head && n !== finalNorm && n.params > 0)
+    .filter((n) => n !== stack && n !== embed && !positions.includes(n) && n !== head && n !== finalNorm && n.params > 0)
     .map(generic);
 
   // Lay blocks out in rows, choosing how many per row to make the whole map about 16:9.
@@ -233,6 +274,7 @@ export function buildLayout(s: Structure): Layout {
   const tall = Math.max(grid.h, hidden * 4);
   const parts = [
     embed ? matrix(embed, { wrap: tall }) : null,
+    ...positions.map((n) => matrix(n, { wrap: tall })),
     stack ? framed(stack, grid) : null,
     finalNorm ? matrix(finalNorm, { transpose: true }) : null,
     head && !head.tensors[0]?.tied ? matrix(head, { wrap: tall }) : null,
@@ -253,9 +295,11 @@ export function buildLayout(s: Structure): Layout {
 }
 
 // Within a layer, the order in which its parts act on the residual stream: each step is its own card in 3D.
-const STEP: Record<string, number> = {
-  input_layernorm: 0, q_proj: 1, k_proj: 1, v_proj: 1, q_norm: 1, k_norm: 1, o_proj: 2,
-  post_attention_layernorm: 3, gate_proj: 4, up_proj: 4, down_proj: 5,
+const STEP: Record<string, number> = { q: 1, k: 1, v: 1, qkv: 1, q_norm: 1, k_norm: 1, o: 2, gate: 4, up: 4, gate_up: 4, down: 5 };
+const stepOf = (n: ModelNode) => {
+  const name = leaf(n.path);
+  if (n.kind === "norm" && !(name in STEP)) return FIRST_NORMS.has(name) ? 0 : 3;
+  return STEP[n.role ?? name] ?? 0;
 };
 
 /** Make the cards of the 3D view: each step of each layer (norm, q k v, o, norm, gate and up, down), and each
@@ -282,7 +326,7 @@ function stackPlates(out: Layout, stack: ModelNode | undefined): void {
     const items = out.placed.filter((p) => inside(p.node.path, f.node.path));
     const steps = new Map<number, Placed[]>();
     for (const p of items) {
-      const k = STEP[p.node.path.slice(p.node.path.lastIndexOf(".") + 1)] ?? 0;
+      const k = stepOf(p.node);
       steps.set(k, [...(steps.get(k) ?? []), p]);
     }
     for (const k of [...steps.keys()].sort((a, b) => a - b)) add(card(`${f.node.path}#${k}`, steps.get(k)!, i * layerGap + k * step), steps.get(k)!);

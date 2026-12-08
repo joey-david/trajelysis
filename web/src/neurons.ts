@@ -1,11 +1,15 @@
 // The neuron view: every MLP neuron of every layer, one row per layer, coloured by its output at the last token
 // of the latest prompt. Columns are binned to the screen; each bin shows its strongest neuron.
 
+import { halfToFloat } from "./activity";
+import { layerOf } from "./targets";
+
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
 export class NeuronView {
   private acts: Float32Array | null = null;
   private layers = 0;
+  private names: string[] = []; // each row's layer number
   private neurons = 0;
   private scale = 1;
   private canvas = $<HTMLCanvasElement>("#neuron-map");
@@ -36,6 +40,7 @@ export class NeuronView {
     const half = new Uint16Array(Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0)).buffer);
     this.acts = Float32Array.from(half, halfToFloat);
     this.layers = r.layers;
+    this.names = (r.paths as string[]).map((p) => String(layerOf(p)));
     this.neurons = r.neurons;
     // Colour scale: the 99.5th percentile of |activation|, so a few huge neurons don't wash out the rest.
     const mags = Float32Array.from(this.acts, Math.abs).sort();
@@ -91,8 +96,7 @@ export class NeuronView {
 
   private labels(): void {
     const box = $("#neuron-layers");
-    if (box.childElementCount === this.layers) return;
-    box.innerHTML = Array.from({ length: this.layers }, (_, l) => `<span>${l}</span>`).join("");
+    box.innerHTML = this.names.map((n) => `<span>${n}</span>`).join("");
   }
 
   private at(e: PointerEvent | MouseEvent): { layer: number; neuron: number; value: number } | null {
@@ -108,16 +112,9 @@ export class NeuronView {
   private hover(e: PointerEvent): void {
     const tip = $("#neuron-tip"), at = this.at(e);
     if (!at) { tip.hidden = true; return; }
-    tip.textContent = `layer ${at.layer} neuron ${at.neuron}  ${at.value.toFixed(2)}`;
+    tip.textContent = `layer ${this.names[at.layer]} neuron ${at.neuron}  ${at.value.toFixed(2)}`;
     tip.hidden = false;
     tip.style.left = `${e.clientX + 14}px`;
     tip.style.top = `${e.clientY + 14}px`;
   }
-}
-
-function halfToFloat(h: number): number {
-  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
-  if (e === 0) return s * 2 ** -14 * (f / 1024);
-  if (e === 31) return f ? NaN : s * Infinity;
-  return s * 2 ** (e - 15) * (1 + f / 1024);
 }

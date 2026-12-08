@@ -22,6 +22,8 @@ export interface ModelNode {
   tensors: { role: string; tensor: string; tied: boolean }[];
   children: ModelNode[];
   groups?: Groups;
+  role?: string; // a layer's matrices: q, k, v, qkv, o, gate, up, gate_up, down
+  in_axis?: 0 | 1; // the weight axis that meets the input: 1 for nn.Linear, 0 for GPT-2's Conv1D
 }
 
 export interface Structure {

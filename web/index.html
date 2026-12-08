@@ -15,7 +15,8 @@
     <div id="mode"><button data-mode="2" class="on">2D</button><button data-mode="3">3D</button><button data-mode="n">Neurons</button></div>
     <input id="search" type="search" placeholder="Go to: 12 mlp, 3 head 5" autocomplete="off" spellcheck="false">
   </header>
-  <div id="legend"><span>−</span><i class="ramp"></i><span>+</span><i class="mixed"></i><span>mixed</span></div>
+  <div id="legend"><span>−</span><i class="ramp"></i><span>+</span><i class="mixed"></i><span>mixed</span>
+    <button id="lit" hidden title="Show or hide how hard each neuron and head fired on the latest prompt"><i></i><span></span></button></div>
   <div id="card" hidden></div>
   <div id="picker" hidden>
     <input type="search" placeholder="Search Hugging Face, or a local folder" autocomplete="off" spellcheck="false">
@@ -24,9 +25,33 @@
   <section id="neurons" hidden>
     <div id="neuron-layers"></div>
     <canvas id="neuron-map"></canvas>
-    <p class="hint">Run a prompt to see which neurons fire.</p>
+    <p class="hint">Neurons light up once a prompt has run. Ask your agent to run one.</p>
     <div id="neuron-tip" hidden></div>
   </section>
+  <section id="chat" hidden>
+    <div class="head"><b>Talk to the model</b>
+      <label title="Join the messages as plain text instead of the model's chat format"><input type="checkbox" id="chat-plain"> Plain text</label>
+      <select id="chat-length" title="Longest answer, in tokens"><option>16</option><option selected>64</option><option>256</option></select>
+      <button id="chat-clear" title="Start a new conversation">New</button><button class="close" title="Close">×</button></div>
+    <div id="chat-log"></div>
+    <div id="trace" hidden>
+      <div class="bar">
+        <div id="trace-grain" class="seg" title="How far each step goes">
+          <button data-grain="op">Op</button><button data-grain="sublayer" class="on">Sublayer</button><button data-grain="layer">Layer</button><button data-grain="token">Token</button><button data-grain="answer">Answer</button>
+        </div>
+        <button id="trace-next" title="Run to the next stop (→)">Step</button><button id="trace-play">Play</button>
+        <label title="Move the map to the part running now"><input type="checkbox" id="trace-follow" checked> Follow</label>
+      </div>
+      <div id="trace-where"></div>
+      <div id="trace-lens"></div>
+      <div id="trace-heads" hidden></div>
+      <div id="trace-silence" hidden><button id="trace-poke">Silence the 20 strongest neurons</button>
+        <select id="trace-scope" title="Silence for this pass only, or as an edit for the rest of the answer"><option value="pass">in this pass</option><option value="edit">from now on</option></select></div>
+      <canvas id="trace-curve" hidden></canvas>
+    </div>
+    <form id="chat-form"><textarea rows="2" placeholder="Say something, then step through the answer"></textarea><button>Send</button></form>
+  </section>
+  <button id="chat-open">Talk to the model</button>
   <button id="operate" title="Copy a prompt that lets an agent inspect and edit this model">Operate with Claude Code, Codex or agy</button>
   <div id="progress"></div>
   <script type="module" src="/src/main.ts"></script>

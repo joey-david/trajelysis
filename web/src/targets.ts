@@ -1,12 +1,13 @@
-// Where each edit lies on the map, so it can be marked: the layer a skip removes, the neurons or heads it scales.
+// Where each edit lies on the map, so it can be marked: the layers left out, the neurons or heads it scales.
 
+import type { Step } from "./activity";
 import type { Edit } from "./api";
-import { type Frame, type Layout, type Placed, pieceSize } from "./layout";
+import { type Layout, type Placed, pieceSize } from "./layout";
 import { cellRect } from "./overlay";
 import type { Rect } from "./view";
 
 export const layerOf = (path: string) => {
-  const m = path.match(/layers\.(\d+)(\.|$)/);
+  const m = path.match(/\.(\d+)(?=\.|$)/); // the first number in a path is the layer: model.layers.3, transformer.h.3
   return m ? Number(m[1]) : -1;
 };
 
@@ -23,18 +24,39 @@ export function groupRect(p: Placed, index: number): Rect {
 export class Targets {
   constructor(private layout: Layout) {}
 
-  private block(layer: number): Frame | undefined {
-    return this.layout.frames.find((f) => f.kind === "block" && layerOf(f.node.path) === layer && !/layers\.\d+\./.test(f.node.path));
+  /** For a stepped pass: the parts not yet run (veiled) and the part running now (outlined). */
+  pass(order: number[], step: Step): { veil: { rect: Rect; g: number }[]; current: { rect: Rect; g: number } | null } {
+    const at = new Map<number, number>();
+    order.forEach((l, i) => { if (!at.has(l)) at.set(l, i); });
+    const veil: { rect: Rect; g: number }[] = [];
+    let current: { rect: Rect; g: number } | null = null;
+    for (const f of this.layout.frames) {
+      const block = f.kind === "block" && /\.\d+$/.test(f.node.path);
+      const part = (f.kind === "attention" || f.kind === "mlp") && /\.\d+\.[^.]+$/.test(f.node.path);
+      if (!block && !part) continue;
+      const i = at.get(layerOf(f.node.path)), sub = f.kind === "mlp" ? 2 : 0;
+      if (block && (i === undefined || i > step.index)) veil.push({ rect: f, g: f.group });
+      if (part && i === step.index && sub > step.sub) veil.push({ rect: f, g: f.group });
+      if (i === step.index && (step.sub === 3 ? block : part && (sub === 2) === (step.sub === 2))) current = { rect: f, g: f.group };
+    }
+    // Before the first layer the embedding is running; after the last, the output head.
+    const end = step.index < 0 ? "embedding" : step.index >= order.length ? "lm_head" : null;
+    const f = end && (this.layout.frames.find((x) => x.kind === end) ?? this.layout.frames.find((x) => x.label === "embedding = lm_head"));
+    if (f) current = { rect: f, g: f.group };
+    return { veil, current };
   }
 
-  /** Where an edit acts on the map: the layer a skip removes, the down_proj columns of neurons, o_proj's for heads. */
+  /** Where edits act on the map: the layers the latest order leaves out, the neurons' columns of down, heads' of o. */
   marks(edits: Edit[]): { rect: Rect; g: number }[] {
     const out: { rect: Rect; g: number }[] = [];
+    const order = edits.filter((e) => e.kind === "layers").at(-1)?.order;
+    if (order) {
+      for (const f of this.layout.frames) {
+        if (f.kind === "block" && /\.\d+$/.test(f.node.path) && !order.includes(layerOf(f.node.path))) out.push({ rect: f, g: f.group });
+      }
+    }
     for (const e of edits) {
-      if (e.kind === "skip") {
-        const b = this.block(layerOf(e.target));
-        if (b) out.push({ rect: b, g: b.group });
-      } else if (e.kind === "activation" && e.cols) {
+      if (e.kind === "activation" && e.cols) {
         const p = this.layout.placed.find((q) => q.node.path === e.target && q.groups);
         if (!p?.groups) continue;
         // The edit's feature range, in whole groups for heads (columns of o_proj) and neurons (size 1).

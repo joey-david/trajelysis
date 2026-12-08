@@ -160,10 +160,10 @@ export class MapScene {
     const key = `${src.key}>${index}:${r0},${r1},${c0},${c1}${parent ? "+" : ""}`;
     let q = this.quads.get(key);
     if (!q) {
-      // Where rows r0..r1 and columns c0..c1 fall in a tile's texture.
+      // Where rows r0..r1 and columns c0..c1 fall in a tile's texture, which holds only the texels it fills.
       const rect = (t: Source) => {
-        const span = TILE * 2 ** t.level, y0 = t.ty * span, x0 = t.tx * span;
-        return new THREE.Vector4((c0 - x0) / span, (r0 - y0) / span, (c1 - x0) / span, (r1 - y0) / span);
+        const k = 2 ** t.level, y0 = t.ty * TILE * k, x0 = t.tx * TILE * k, h = t.tile.h * k, w = t.tile.w * k;
+        return new THREE.Vector4((c0 - x0) / w, (r0 - y0) / h, (c1 - x0) / w, (r1 - y0) / h);
       };
       const material = new THREE.ShaderMaterial({
         vertexShader, fragmentShader, side: THREE.DoubleSide,

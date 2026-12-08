@@ -88,7 +88,7 @@ def merge(spans: list[tuple[int, int]], gap: int) -> list[tuple[int, int]]:
 
 
 class Store:
-    def __init__(self, source: Source, cache: Path | None = None, workers: int = 8, stream: bool = False):
+    def __init__(self, source: Source, cache: Path | None = None, workers: int = 48, stream: bool = False):
         self.source = source
         self.stream_all = stream  # read every tensor by ranges, even local ones (used by tests)
         self.dir = (cache or Path.home() / ".cache" / "loupe") / "v2" / source.key
@@ -108,6 +108,8 @@ class Store:
         # Edits: per tensor, the regions written since loading, in order, and a version that changes with them.
         self.patches: dict[str, list[tuple[int, int, int, int, np.ndarray]]] = defaultdict(list)
         self.versions: dict[str, int] = defaultdict(int)
+        # Workers mostly wait on the network; building a local pyramid takes memory, so few build at once.
+        self.building = threading.Semaphore(4)
         for _ in range(workers):
             threading.Thread(target=self._work, daemon=True).start()
 
@@ -176,7 +178,7 @@ class Store:
         return False
 
     def prepare(self, name: str) -> None:
-        with self.locks[name]:
+        with self.building, self.locks[name]:
             if not self.path(name, "done").exists():
                 self.dir.mkdir(parents=True, exist_ok=True)
                 self.build(name)
@@ -327,19 +329,27 @@ class Store:
             v = to_float(np.asarray(self.raw(name)[r0:r1, c0:c1]), self.info(name).dtype)
         return self._overlay(name, v, r0, c0)
 
+    def servable(self, name: str, k: int, ty: int, tx: int, priority: float = 0.0) -> bool:
+        """Whether a tile can be served now; if not, queue its making (smaller priority first)."""
+        k = max(0, min(k, self.top(name)))
+        if not self.streaming(name):
+            return self.want(name)
+        key = (name, k, ty, tx, self.versions[name])
+        if key in self.made or ((path := self._tile_path(key)) is not None and path.exists()):
+            return True
+        self._queue(key, lambda: self._make(key), priority)
+        return False
+
     def tile(self, name: str, k: int, ty: int, tx: int, priority: float = 0.0) -> bytes | None:
         """A 256 x 256 x 2 float16 tile (mean, rms); None while it is being made (smaller priority first)."""
+        if not self.servable(name, k, ty, tx, priority):
+            return None
         k = max(0, min(k, self.top(name)))
         if self.streaming(name):
             key = (name, k, ty, tx, self.versions[name])
             if key in self.made:
                 return self.made[key]
-            if (path := self._tile_path(key)) is not None and path.exists():
-                return zlib.decompress(path.read_bytes())
-            self._queue(key, lambda: self._make(key), priority)
-            return None
-        if not self.want(name):
-            return None
+            return zlib.decompress(self._tile_path(key).read_bytes())
         rows, cols = slice(ty * TILE, (ty + 1) * TILE), slice(tx * TILE, (tx + 1) * TILE)
         if k == 0:
             v = self.read(name, rows, cols)

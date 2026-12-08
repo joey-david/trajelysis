@@ -2,6 +2,7 @@
 // names, then head and neuron boundaries, then the grid of single weights, then their values. Outlines and names
 // are projected through the camera, so they follow the plates into the tower; the finer marks are for the map.
 
+import type { Activity } from "./activity";
 import { type Layout, type Piece, type Placed, pieceSize } from "./layout";
 import type { Tiles } from "./tiles";
 import type { Space } from "./space";
@@ -30,6 +31,9 @@ export class Overlay {
   private dpr = 1;
   selected: { rect: Rect; g: number } | null = null; // what a search or click found
   marks: { rect: Rect; g: number }[] = []; // skipped layers, edited neurons and heads
+  activity: Activity | null = null; // lights neurons and heads by how hard they fired on the latest prompt
+  veil: { rect: Rect; g: number }[] = []; // a stepped pass: the parts not yet run, darkened
+  current: { rect: Rect; g: number } | null = null; // and the part running now
 
   constructor(private canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.ctx = canvas.getContext("2d")!;
@@ -46,7 +50,16 @@ export class Overlay {
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     c.clearRect(0, 0, space.width, space.height);
     c.textBaseline = "top";
+    c.fillStyle = "rgba(16,18,22,0.72)";
+    for (const v of this.veil) {
+      const q = corners(space, v.rect, v.g);
+      if (q) { polygon(c, q); c.fill(); }
+    }
     this.frames(space);
+    if (this.current) {
+      const q = corners(space, this.current.rect, this.current.g);
+      if (q) { c.strokeStyle = "rgb(200,255,90)"; c.lineWidth = 2; polygon(c, q); c.stroke(); }
+    }
     c.setLineDash([4, 3]);
     c.strokeStyle = "rgba(255,143,61,0.95)";
     c.lineWidth = 1.5;
@@ -70,6 +83,7 @@ export class Overlay {
         const [w, h] = pieceSize(p, piece);
         const [sx, sy] = view.screenOf(piece.x, piece.y);
         if (sx > view.width || sy > view.height || sx + w * view.s < 0 || sy + h * view.s < 0) return;
+        if (p.groups && this.activity) this.glow(p, piece, view, this.activity);
         this.cells(p, piece, view);
         if (p.groups) this.groups(p, piece, view);
       });
@@ -149,6 +163,30 @@ export class Overlay {
       const text = String(i);
       if (alongX) this.label(text, mid - 3 * text.length, Math.max(sy, 0) + 6, alpha, 11, 500);
       else this.label(text, Math.max(sx, 0) + 6, mid - 6, alpha, 11, 500);
+    }
+  }
+
+  /** Light each neuron's line or head's band by how hard it fired; where a pixel spans several, the strongest. */
+  private glow(p: Placed, piece: Piece, view: View, activity: Activity): void {
+    const level = activity.level(p);
+    if (!level) return;
+    const g = p.groups!, alongX = (g.axis === 0) === p.transpose;
+    const spacing = g.size * (g.axis === 0 ? p.rowScale : p.colScale) * view.s;
+    const [w, h] = pieceSize(p, piece);
+    const [sx, sy] = view.screenOf(piece.x, piece.y);
+    const start = alongX ? sx : sy, across0 = Math.max(alongX ? sy : sx, 0);
+    const across1 = Math.min(alongX ? sy + h * view.s : sx + w * view.s, alongX ? view.height : view.width);
+    const end = Math.min(start + g.count * spacing, alongX ? view.width : view.height);
+    const step = Math.max(1, spacing); // one stripe per group, or per pixel when groups are finer
+    const c = this.ctx;
+    for (let at = Math.max(start, start + Math.floor((0 - start) / step) * step); at < end; at += step) {
+      const i0 = Math.floor((at - start) / spacing), i1 = Math.min(g.count, Math.max(i0 + 1, Math.floor((at + step - start) / spacing)));
+      let k = 0;
+      for (let i = i0; i < i1; i++) k = Math.max(k, level(i));
+      if (k < 0.05) continue;
+      c.fillStyle = `rgba(200,255,90,${(0.15 + 0.65 * k).toFixed(3)})`;
+      if (alongX) c.fillRect(at, across0, step, across1 - across0);
+      else c.fillRect(across0, at, across1 - across0, step);
     }
   }
 

@@ -4,7 +4,9 @@
 // edits show here as they make them.
 
 import "./app.css";
+import { Activity } from "./activity";
 import { onState, watchState } from "./api";
+import { Chat } from "./chat";
 import { buildLayout } from "./layout";
 import { Overlay, cellRect } from "./overlay";
 import { NeuronView } from "./neurons";
@@ -28,16 +30,56 @@ async function start(): Promise<void> {
   const ui = new Ui(structure, layout, tiles);
   const targets = new Targets(layout), neurons = new NeuronView();
   new Picker();
+  // A stepped answer lights its pass: what has run, the part running now, and a veil over the rest.
+  const chat = new Chat(), stepped = new Activity();
+  chat.onStep = (pass, step, follow) => {
+    if (pass && step) {
+      stepped.setPass(pass, step);
+      overlay.activity = stepped;
+      const where = targets.pass(pass.order, step);
+      overlay.veil = where.veil;
+      overlay.current = where.current;
+      if (follow && where.current) {
+        // Frame the part in the map left of the panel, not under it.
+        const r = where.current.rect, panel = 420 / innerWidth;
+        space.fly({ ...r, w: r.w / (1 - panel) }, where.current.g);
+      }
+    } else {
+      overlay.activity = lit.classList.contains("on") ? activity : null;
+      overlay.veil = [];
+      overlay.current = null;
+    }
+    dirty = true;
+  };
   ui.operate();
   let dirty = true;
+  let arrived = false; // tiles came in: redrawn a few times a second, so loading leaves time to fetch
   let pointer: { x: number; y: number } | null = null;
-  tiles.onLoad = () => { dirty = true; };
+  tiles.onLoad = () => { arrived = true; };
   // Every tool call returns the edits in force: redraw edited tensors and mark edited neurons, heads and layers.
-  onState((s) => {
+  // A new run lights the neurons and heads that fired; the button in the legend turns that off and on.
+  const activity = new Activity(), lit = $<HTMLButtonElement>("#lit");
+  let run = 0, edits = "";
+  lit.addEventListener("click", () => {
+    overlay.activity = overlay.activity ? null : activity;
+    lit.classList.toggle("on", overlay.activity !== null);
+    dirty = true;
+  });
+  onState(async (s) => {
     tiles.setVersions(s.versions);
     overlay.marks = targets.marks(s.edits);
-    if (neurons.open) neurons.load();
     dirty = true;
+    if (JSON.stringify(s.edits) !== edits) { edits = JSON.stringify(s.edits); chat.refresh(); }
+    if (s.run && s.run.n !== run) {
+      run = s.run.n;
+      await activity.load();
+      overlay.activity = activity;
+      lit.hidden = false;
+      lit.classList.add("on");
+      lit.querySelector("span")!.textContent = `Lit by “${s.run.prompt.length > 40 ? `${s.run.prompt.slice(0, 39)}…` : s.run.prompt}”`;
+      if (neurons.open) neurons.load();
+      dirty = true;
+    }
   });
   space.controls.addEventListener("change", () => { dirty = true; });
   ui.onFly((r, g, select) => {
@@ -140,14 +182,14 @@ async function start(): Promise<void> {
 
   /* ---------- frames ---------- */
 
-  let last = performance.now();
+  let last = performance.now(), drawn = 0;
   const loop = (now: number) => {
     const moving = space.update(Math.min(0.05, (now - last) / 1000));
     last = now;
-    if (moving || dirty) {
-      dirty = false;
+    if (moving || dirty || ((arrived || scene.fading) && now - drawn > 80)) {
+      dirty = arrived = false;
+      drawn = now;
       scene.draw(space);
-      if (scene.fading) dirty = true;
       overlay.draw(space);
       ui.crumbs(space);
       ui.hover(space.width, space.height, pointer?.x ?? 0, pointer?.y ?? 0, pointer && !drag ? space.pick(pointer.x, pointer.y) : null);

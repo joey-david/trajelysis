@@ -6,7 +6,9 @@ import { TILE } from "./types";
 export interface Tile {
   born: number; // when it arrived, to fade it in
   tex: THREE.DataTexture;
-  data: Uint16Array; // half floats, row-major, two channels
+  data: Uint16Array | null; // half floats, row-major, two channels; kept only at level 0, where values are read
+  h: number; // texels filled: tiles at a tensor's edge hold only the part the tensor covers
+  w: number;
   used: number;
 }
 
@@ -33,15 +35,22 @@ export function halfToFloat(h: number): number {
 
 export class Tiles {
   private cache = new Map<string, Tile>();
-  private inflight = new Map<string, AbortController>();
+  private inflight = new Set<string>(); // keys being fetched
+  private batches = 0;
   private retryAt = new Map<string, number>();
-  private queue: Want[] = [];
+  private missing: Want[] = []; // what the latest frame lacks
+  private queue: Want[] = []; // what the server says is ready, to fetch
+  private asking = false;
+  private timer = 0;
   private versions = new Map<string, number>();
   readonly rms = new Map<string, number>(); // typical weight size per tensor, from its first tile (the coarsest)
   frame = 0;
   onLoad: () => void = () => {};
 
-  constructor(private capacity = 900, private parallel = 8) {}
+  private texels = 0;
+
+  // Texels kept: a full screen at the finest detail drawn is about 100 full tiles, and fades draw their parents.
+  constructor(private capacity = 320 * TILE * TILE, private parallel = 4) {}
 
   version(tensor: string): number { return this.versions.get(tensor) ?? 0; }
 
@@ -68,64 +77,104 @@ export class Tiles {
     return t;
   }
 
-  /** Ask for the tiles a frame is missing, nearest the centre first; stop fetching what is no longer wanted. */
+  /** Note the tiles a frame is missing, nearest the centre first; stop fetching what is no longer wanted. */
   want(list: Want[]): void {
-    const now = performance.now();
-    this.queue = list.filter((w) => !this.cache.has(this.key(w.tensor, w.level, w.y, w.x)) && (this.retryAt.get(this.key(w.tensor, w.level, w.y, w.x)) ?? 0) <= now)
-      .sort((a, b) => a.priority - b.priority);
-    const keep = new Set(this.queue.map((w) => this.key(w.tensor, w.level, w.y, w.x)));
-    for (const [key, ctl] of this.inflight) if (!keep.has(key)) { ctl.abort(); this.inflight.delete(key); }
-    this.pump();
+    const now = performance.now(), keep = new Set<string>();
+    this.missing = list.filter((w) => {
+      const key = this.key(w.tensor, w.level, w.y, w.x);
+      if (this.cache.has(key) || (this.retryAt.get(key) ?? 0) > now) return false;
+      keep.add(key);
+      return true;
+    }).sort((a, b) => a.priority - b.priority);
+    this.queue = this.queue.filter((w) => keep.has(this.key(w.tensor, w.level, w.y, w.x)));
+    if (this.missing.length && !this.timer && !this.asking) this.timer = setTimeout(() => this.ask(), 100);
   }
 
+  /** Tell the server every missing tile in one request; it starts making them and says which are ready, and
+   *  those are fetched. Asked again while any are missing, which also keeps the server's jobs alive. */
+  private async ask(): Promise<void> {
+    this.timer = 0;
+    const items = this.missing.filter((w) => !this.cache.has(this.key(w.tensor, w.level, w.y, w.x))).slice(0, 5000);
+    if (!items.length) return;
+    this.asking = true;
+    try {
+      const r = await fetch("/api/want", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(items.map((w) => [w.tensor, w.level, w.y, w.x, Math.round(w.priority)])) });
+      if (r.ok) this.queue = ((await r.json()) as number[]).map((i) => items[i]);
+      this.pump();
+    } catch { /* server restarting */ }
+    this.asking = false;
+    if (this.missing.length) this.timer = setTimeout(() => this.ask(), 500);
+  }
+
+  /** Fetch ready tiles in batches, a few batches at a time. */
   private pump(): void {
-    while (this.inflight.size < this.parallel && this.queue.length) {
-      const w = this.queue.shift()!;
-      const key = this.key(w.tensor, w.level, w.y, w.x);
-      if (this.inflight.has(key)) continue;
-      const ctl = new AbortController();
-      this.inflight.set(key, ctl);
-      this.fetch(w, key, ctl.signal).finally(() => { this.inflight.delete(key); this.pump(); });
+    while (this.batches < this.parallel && this.queue.length) {
+      const batch: { w: Want; key: string }[] = [];
+      while (batch.length < 128 && this.queue.length) {
+        const w = this.queue.shift()!, key = this.key(w.tensor, w.level, w.y, w.x);
+        if (!this.inflight.has(key) && !this.cache.has(key)) batch.push({ w, key });
+      }
+      if (!batch.length) break;
+      batch.forEach((b) => this.inflight.add(b.key));
+      this.batches++;
+      this.fetch(batch).finally(() => {
+        batch.forEach((b) => this.inflight.delete(b.key));
+        this.batches--;
+        this.pump();
+      });
     }
   }
 
-  private async fetch(w: Want, key: string, signal: AbortSignal): Promise<void> {
+  private async fetch(batch: { w: Want; key: string }[]): Promise<void> {
     try {
-      const r = await fetch(`/api/tile?t=${encodeURIComponent(w.tensor)}&l=${w.level}&y=${w.y}&x=${w.x}&v=${this.version(w.tensor)}&p=${Math.round(w.priority)}`, { signal });
-      if (r.status === 202) { // still being prepared: ask again shortly
-        this.retryAt.set(key, performance.now() + 800);
-        setTimeout(() => this.onLoad(), 850);
-        return;
-      }
+      const r = await fetch("/api/tiles", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(batch.map(({ w }) => [w.tensor, w.level, w.y, w.x])) });
       if (!r.ok) throw new Error(String(r.status));
-      const data = new Uint16Array(await r.arrayBuffer());
-      const tex = new THREE.DataTexture(data, TILE, TILE, THREE.RGFormat, THREE.HalfFloatType);
-      tex.minFilter = tex.magFilter = THREE.NearestFilter;
-      tex.generateMipmaps = false;
-      tex.needsUpdate = true;
-      this.cache.set(key, { tex, data, used: this.frame, born: performance.now() });
-      if (!this.rms.has(w.tensor)) this.rms.set(w.tensor, rootMeanSquare(data));
+      // A uint32 header length, a JSON list of each tile's [h, w] (null if not ready), then their texels.
+      const buf = await r.arrayBuffer();
+      const n = new DataView(buf).getUint32(0, true);
+      const sizes: ([number, number] | null)[] = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+      let at = 4 + n;
+      sizes.forEach((size, i) => {
+        if (!size) return; // no longer ready (an edit since): the next ask covers it
+        const [th, tw] = size, { w, key } = batch[i];
+        const data = new Uint16Array(buf.slice(at, at + th * tw * 4));
+        at += th * tw * 4;
+        const tex = new THREE.DataTexture(data, tw, th, THREE.RGFormat, THREE.HalfFloatType);
+        tex.minFilter = tex.magFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        tex.needsUpdate = true;
+        // Once on the GPU, a coarse tile's bytes are not needed in the page; letting them go halves its memory.
+        if (w.level > 0) tex.onUpdate = () => { (tex.image as { data: Uint16Array | null }).data = null; };
+        this.cache.set(key, { tex, data: w.level === 0 ? data : null, h: th, w: tw, used: this.frame, born: performance.now() });
+        this.texels += th * tw;
+        if (!this.rms.has(w.tensor)) this.rms.set(w.tensor, rootMeanSquare(data));
+      });
       this.evict();
       this.onLoad();
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") this.retryAt.set(key, performance.now() + 4000);
+    } catch {
+      const later = performance.now() + 4000;
+      batch.forEach((b) => this.retryAt.set(b.key, later));
     }
   }
 
   private evict(): void {
-    if (this.cache.size <= this.capacity) return;
+    if (this.texels <= this.capacity) return;
     const old = [...this.cache.entries()].filter(([, t]) => t.used < this.frame).sort((a, b) => a[1].used - b[1].used);
-    for (const [key, t] of old.slice(0, this.cache.size - this.capacity)) {
+    for (const [key, t] of old) {
+      if (this.texels <= this.capacity * 0.9) break;
       t.tex.dispose();
       this.cache.delete(key);
+      this.texels -= t.h * t.w;
     }
   }
 
   /** The value of one weight, if its level-0 tile is here. */
   value(tensor: string, row: number, col: number): number | undefined {
     const t = this.find(tensor, 0, Math.floor(row / TILE), Math.floor(col / TILE))?.tile;
-    if (!t) return undefined;
-    return halfToFloat(t.data[((row % TILE) * TILE + (col % TILE)) * 2]);
+    if (!t?.data) return undefined;
+    return halfToFloat(t.data[((row % TILE) * t.w + (col % TILE)) * 2]);
   }
 }
 

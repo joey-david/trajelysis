@@ -113,7 +113,7 @@ export class Ui {
     }
   }
 
-  /** "12", "layer 12 mlp", "3 down", "12 head 5", "embedding": find a module and fly to it. */
+  /** "12", "layer 12 mlp", "3 down", "12 head 5", "3 expert 7", "embedding": find a module and fly to it. */
   search(query: string): void {
     const q = query.toLowerCase().trim();
     const nums = [...q.matchAll(/\d+/g)].map((m) => Number(m[0]));
@@ -125,7 +125,8 @@ export class Ui {
       const block = frames.find((f) => f.kind === "block" && f.label === String(nums[0]));
       if (block) frames = frames.filter((f) => f === block || f.node.path.startsWith(`${block.node.path}.`));
     }
-    const match = (f: Frame) => roles.every((w) => labelOf(f.node).includes(w) || f.kind.includes(w) || f.node.path.toLowerCase().includes(w));
+    const expert = words.includes("expert") && nums.length > 1 ? `expert ${nums[1]}` : null;
+    const match = (f: Frame) => expert ? labelOf(f.node) === expert : roles.every((w) => labelOf(f.node).includes(w) || f.kind.includes(w) || f.node.path.toLowerCase().includes(w));
     const candidates = frames.filter(match).sort((a, b) => a.depth - b.depth);
     const frame = (roles.length ? candidates.find((f) => f.kind !== "stack") : candidates[0]) ?? undefined;
     let target: Rect | undefined = frame;
