@@ -94,7 +94,7 @@ async function start(): Promise<void> {
     const hit = space.pick(e.clientX, e.clientY);
     if (!hit) return;
     const [cx, cy, cw, ch] = cellRect(hit.placed, hit.piece, hit.row, hit.col);
-    const at = ui.framesAt(cx + cw / 2, cy + ch / 2).filter((f) => f.group === hit.placed.group);
+    const at = ui.framesAt(cx + cw / 2, cy + ch / 2);
     const next = at.find((f) => space.closer(f) > 1.15);
     if (next) space.fly(next, next.group);
     else if (space.mode === "2d") view.zoomAt(e.clientX, e.clientY, 4);
@@ -113,7 +113,7 @@ async function start(): Promise<void> {
     else if (e.key === "Escape") {
       // Out: the innermost module around the centre that framing would shrink.
       const f = space.focus();
-      const out = ui.framesAt(f.x, f.y).filter((fr) => fr.group === f.g).reverse().find((fr) => space.closer(fr) < 0.87);
+      const out = ui.framesAt(f.x, f.y).reverse().find((fr) => space.closer(fr) < 0.87);
       if (out) space.fly(out, out.group); else space.home();
     } else if (space.mode === "2d" && (e.key === "+" || e.key === "=")) view.zoomAt(view.width / 2, view.height / 2, 2);
     else if (space.mode === "2d" && e.key === "-") view.zoomAt(view.width / 2, view.height / 2, 0.5);

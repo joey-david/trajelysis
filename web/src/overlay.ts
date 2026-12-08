@@ -92,7 +92,7 @@ export class Overlay {
       const sw = Math.hypot(q[1][0] - sx, q[1][1] - sy), sh = Math.hypot(q[3][0] - sx, q[3][1] - sy);
       const matrix = ["linear", "embedding", "lm_head", "norm"].includes(f.kind);
       const big = Math.max(sw, sh);
-      const outline = matrix ? 0.16 * smooth(24, 90, big) : 0.1 * smooth(16, 60, sw);
+      const outline = matrix ? 0.16 * smooth(24, 90, big) : 0.1 * smooth(16, 60, sw) * (1 - space.t);
       if (outline > 0.01) {
         c.strokeStyle = `rgba(233,237,242,${outline})`;
         c.lineWidth = 1;

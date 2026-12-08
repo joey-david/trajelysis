@@ -9,7 +9,7 @@ import { type Rect, View } from "./view";
 
 const FOV = 30;
 const AZ = (-50 * Math.PI) / 180; // the stack is seen from the front-left...
-const EL = (14 * Math.PI) / 180; // ...and a little above
+const EL = (20 * Math.PI) / 180; // ...and a little above
 
 // What the camera looks at (a map point of a group), and from where: turned `az` about the vertical axis from
 // straight on, and raised `el` above the horizontal.
@@ -214,7 +214,12 @@ export class Space {
   fly(r: Rect, g: number): void {
     if (this.mode === "2d") { this.view.fit(r); return; }
     if (this.mode !== "3d") return;
-    const to = this.world(r.x + r.w / 2, r.y + r.h / 2, g, 1);
+    // A module spread over several cards: aim at the middle of them.
+    const cards = this.layout.groups.map((gr, i) => ({ gr, i }))
+      .filter(({ gr }) => gr.x >= r.x - 1 && gr.y >= r.y - 1 && gr.x + gr.w <= r.x + r.w + 1 && gr.y + gr.h <= r.y + r.h + 1);
+    const to = cards.length > 1
+      ? cards.reduce((v, { gr, i }) => v.add(this.world(gr.x + gr.w / 2, gr.y + gr.h / 2, i, 1)), new THREE.Vector3()).divideScalar(cards.length)
+      : this.world(r.x + r.w / 2, r.y + r.h / 2, g, 1);
     const d1 = Math.max(r.w / this.camera.aspect, r.h) / 0.84 / (2 * Math.tan((FOV * Math.PI) / 360));
     this.tween = { from: this.controls.target.clone(), to, d0: this.camera.position.distanceTo(this.controls.target), d1, start: performance.now() };
   }

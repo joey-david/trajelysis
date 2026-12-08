@@ -33,9 +33,8 @@ export class Ui {
   /** The breadcrumb of what surrounds the centre of the screen; each part flies to that module. */
   crumbs(space: Space): void {
     // Only modules that fill much of the screen: the ones you are inside.
-    const { x, y, g, scale } = space.focus();
-    const frames = this.framesAt(x, y).filter((f) => (f.group === g || space.mode === "2d")
-      && (f.w * scale > 0.5 * space.width || f.h * scale > 0.5 * space.height));
+    const { x, y, scale } = space.focus();
+    const frames = this.framesAt(x, y).filter((f) => (f.w * scale > 0.5 * space.width || f.h * scale > 0.5 * space.height));
     const nav = $("#crumbs");
     const parts = [`<button data-i="-1">${escape(this.s.model.ref.split("/").pop()!)}</button>`,
       ...frames.map((f, i) => `<button data-i="${i}">${escape(frameName(f))}</button>`)];

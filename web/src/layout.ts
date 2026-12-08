@@ -252,21 +252,46 @@ export function buildLayout(s: Structure): Layout {
   return out;
 }
 
-/** Make each layer, and each top-level part, a card for the 3D view: centred on the z axis, stacked back to front. */
+// Within a layer, the order in which its parts act on the residual stream: each step is its own card in 3D.
+const STEP: Record<string, number> = {
+  input_layernorm: 0, q_proj: 1, k_proj: 1, v_proj: 1, q_norm: 1, k_norm: 1, o_proj: 2,
+  post_attention_layernorm: 3, gate_proj: 4, up_proj: 4, down_proj: 5,
+};
+
+/** Make the cards of the 3D view: each step of each layer (norm, q k v, o, norm, gate and up, down), and each
+ *  top-level part, centred on the z axis and stacked back to front in forward-pass order. */
 function stackPlates(out: Layout, stack: ModelNode | undefined): void {
   const blocks = out.frames.filter((f) => f.kind === "block" && stack && f.node.path.startsWith(`${stack.path}.`));
   const parts = out.frames.filter((f) => f.depth === 0 && f.kind !== "stack");
-  // Seen from the front-left, each card leaves its left part (norm and attention) visible behind the next.
-  const spacing = Math.round(0.4 * Math.max(1, ...blocks.map((f) => f.w)));
-  const plate = (f: Frame, z: number): Group =>
-    ({ path: f.node.path, x: f.x, y: f.y, w: f.w, h: f.h, offset: [-(f.x + f.w / 2), -(f.y + f.h / 2), z] });
+  const step = Math.round(0.07 * Math.max(1, ...blocks.map((f) => f.w)));
+  const layerGap = 7 * step; // six steps and a gap
+  const inside = (path: string, root: string) => path === root || path.startsWith(`${root}.`);
+  const card = (path: string, items: Placed[], z: number): Group => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of items) for (const piece of p.pieces) {
+      const [w, h] = pieceSize(p, piece);
+      x0 = Math.min(x0, piece.x); y0 = Math.min(y0, piece.y); x1 = Math.max(x1, piece.x + w); y1 = Math.max(y1, piece.y + h);
+    }
+    return { path, x: x0, y: y0, w: x1 - x0, h: y1 - y0, offset: [-(x0 + x1) / 2, -(y0 + y1) / 2, z] };
+  };
+  const groups: Group[] = [];
+  const add = (g: Group, items: Placed[]) => { for (const p of items) p.group = groups.length; groups.push(g); };
   const below = parts.filter((f) => f.kind === "embedding"), above = parts.filter((f) => f.kind !== "embedding");
-  out.groups = [
-    ...below.map((f, i) => plate(f, -(i + 1.5) * spacing)),
-    ...blocks.map((f, i) => plate(f, i * spacing)),
-    ...above.map((f, i) => plate(f, (blocks.length + 0.5 + i) * spacing)),
-  ];
-  const groupOf = (path: string) => out.groups.findIndex((g) => path === g.path || path.startsWith(`${g.path}.`));
-  for (const f of out.frames) f.group = groupOf(f.node.path);
-  for (const p of out.placed) p.group = groupOf(p.node.path);
+  below.forEach((f, i) => { const items = out.placed.filter((p) => inside(p.node.path, f.node.path)); add(card(f.node.path, items, -(i + 1.5) * layerGap), items); });
+  blocks.forEach((f, i) => {
+    const items = out.placed.filter((p) => inside(p.node.path, f.node.path));
+    const steps = new Map<number, Placed[]>();
+    for (const p of items) {
+      const k = STEP[p.node.path.slice(p.node.path.lastIndexOf(".") + 1)] ?? 0;
+      steps.set(k, [...(steps.get(k) ?? []), p]);
+    }
+    for (const k of [...steps.keys()].sort((a, b) => a - b)) add(card(`${f.node.path}#${k}`, steps.get(k)!, i * layerGap + k * step), steps.get(k)!);
+  });
+  above.forEach((f, i) => { const items = out.placed.filter((p) => inside(p.node.path, f.node.path)); add(card(f.node.path, items, (blocks.length + 0.5 + i) * layerGap), items); });
+  out.groups = groups;
+  // A matrix's outline goes with its card; a module's (layer, attention, mlp) with its first card.
+  for (const f of out.frames) {
+    const own = out.placed.filter((p) => inside(p.node.path, f.node.path)).map((p) => p.group).filter((g) => g >= 0);
+    f.group = own.length ? Math.min(...own) : -1;
+  }
 }
