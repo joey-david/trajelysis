@@ -9,8 +9,6 @@ from loupe.source import Source
 from loupe.structure import load_structure
 from loupe.tiles import Store
 
-PREFETCH_LIMIT = 8 << 30  # download whole models up to 8 GB in the background; larger ones only as viewed
-
 
 def walk(node: dict):
     yield node
@@ -23,12 +21,8 @@ class Session:
         self.source = Source(ref, revision)
         self.structure = load_structure(self.source)
         self.names = list(self.structure["tensors"])
-        size = sum(self.source.tensors[n].nbytes for n in self.names)
-        # Models that fit are downloaded whole and prepared in drawing order; tiles asked for on screen jump the queue.
-        self.store = Store(self.source, cache=cache, whole_files=size <= PREFETCH_LIMIT)
-        if self.store.whole:
-            for name in reversed(self.names):
-                self.store.want(name)
+        # Nothing is downloaded up front: tiles are read as they come on screen, at the detail shown.
+        self.store = Store(self.source, cache=cache)
         nodes = list(walk(self.structure["root"]))
         params = {t["tensor"]: f"{n['path']}.{t['role']}" for n in nodes for t in n["tensors"] if not t["tied"]}
         self.live = Live(self.source, params, device)

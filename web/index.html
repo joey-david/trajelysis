@@ -27,26 +27,7 @@
     <p class="hint">Run a prompt to see which neurons fire.</p>
     <div id="neuron-tip" hidden></div>
   </section>
-  <aside id="side">
-    <div class="tabs"><button id="connect" title="Let Claude Code, Codex or another agent operate this model">Connect an agent</button><span id="live"></span></div>
-    <div id="agent" hidden>
-      <p>Paste this into Claude Code, Codex or any agent that can run curl. It reads a guide and then edits the model here; you see its edits as it makes them.</p>
-      <p id="agent-prompt"></p>
-      <button id="agent-copy">Copy</button>
-    </div>
-    <div class="pane" id="edit">
-      <div id="selection"><p class="hint">Click the map to select a weight, a neuron or head, a matrix or a layer.</p></div>
-      <p id="edit-error" class="error"></p>
-      <div class="prompt">
-        <textarea id="prompt" rows="2" spellcheck="false">The capital of France is</textarea>
-        <button id="run">Run</button>
-      </div>
-      <div id="output"></div>
-      <div class="edits-head"><span>Edits</span><button id="undo" disabled>Undo</button><button id="export" disabled>Export</button></div>
-      <ol id="edits"><li class="hint">No edits yet.</li></ol>
-      <p id="exported" class="hint"></p>
-    </div>
-  </aside>
+  <button id="operate" title="Copy a prompt that lets an agent inspect and edit this model">Operate with Claude Code, Codex or agy</button>
   <div id="progress"></div>
   <script type="module" src="/src/main.ts"></script>
 </body>

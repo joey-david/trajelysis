@@ -91,7 +91,7 @@ export class Tiles {
 
   private async fetch(w: Want, key: string, signal: AbortSignal): Promise<void> {
     try {
-      const r = await fetch(`/api/tile?t=${encodeURIComponent(w.tensor)}&l=${w.level}&y=${w.y}&x=${w.x}&v=${this.version(w.tensor)}`, { signal });
+      const r = await fetch(`/api/tile?t=${encodeURIComponent(w.tensor)}&l=${w.level}&y=${w.y}&x=${w.x}&v=${this.version(w.tensor)}&p=${Math.round(w.priority)}`, { signal });
       if (r.status === 202) { // still being prepared: ask again shortly
         this.retryAt.set(key, performance.now() + 800);
         setTimeout(() => this.onLoad(), 850);

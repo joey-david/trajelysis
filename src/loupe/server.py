@@ -45,9 +45,9 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
         return ctx.session.structure
 
     @app.get("/api/tile")
-    def get_tile(t: str, l: int, y: int, x: int) -> Response:  # noqa: E741
+    def get_tile(t: str, l: int, y: int, x: int, p: float = 0.0) -> Response:  # noqa: E741
         known(t)
-        data = ctx.session.store.tile(t, l, y, x)
+        data = ctx.session.store.tile(t, l, y, x, p)
         if data is None:
             return Response(status_code=202)
         return Response(data, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
@@ -60,7 +60,7 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
 
     @app.get("/api/progress")
     def get_progress() -> dict:
-        return ctx.session.store.progress(ctx.session.names)
+        return ctx.session.store.progress()
 
     @app.get("/api/state")
     def get_state() -> dict:

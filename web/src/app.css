@@ -84,9 +84,11 @@ header > * { pointer-events: auto; }
 #card .val { margin-top: 2px; font-size: 20px; font-weight: 500; font-variant-numeric: tabular-nums; }
 
 #progress {
-  position: fixed; left: 0; right: 0; bottom: 0; height: 2px;
-  background: linear-gradient(90deg, rgba(233, 237, 242, 0.5) calc(var(--done, 0) * 100%), transparent 0);
+  position: fixed; left: 0; right: 0; bottom: 0; height: 2px; opacity: 0; transition: opacity 0.4s;
+  background: linear-gradient(90deg, transparent, rgba(233, 237, 242, 0.6), transparent) 0 0 / 30% 100% no-repeat;
+  animation: busy 1.2s linear infinite;
 }
+#progress.on { opacity: 1; }
 
 /* ---------- model picker ---------- */
 
@@ -106,85 +108,29 @@ header > * { pointer-events: auto; }
 #picker li span:last-child { grid-row: 1; grid-column: 2; }
 #picker li[data-id]:hover { background: var(--line); }
 
-/* ---------- side panel ---------- */
+/* ---------- agents ---------- */
 
-#side {
-  position: fixed; top: 52px; right: 12px; bottom: 12px; width: 340px; z-index: 1;
-  display: flex; flex-direction: column;
-  background: var(--panel); backdrop-filter: blur(12px); border: 1px solid var(--line); border-radius: 8px;
-}
-#side.busy .tabs::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; background: linear-gradient(90deg, transparent, var(--warm), transparent); background-size: 50% 100%; animation: busy 1s linear infinite; }
 @keyframes busy { from { background-position: -50% 0; } to { background-position: 150% 0; } }
-.tabs { position: relative; display: flex; align-items: center; gap: 2px; padding: 6px; border-bottom: 1px solid var(--line); }
-.tabs button { background: none; border: 0; border-radius: 4px; padding: 4px 10px; color: var(--muted); font: inherit; cursor: pointer; }
-.tabs button.on { background: var(--line); color: var(--ink); }
-#live { margin-left: auto; padding-right: 6px; color: var(--muted); font-size: 12px; }
-.pane { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px; }
-#side button:not(.tabs button) {
-  padding: 4px 10px; background: var(--line); border: 0; border-radius: 4px; color: var(--ink); font: inherit; cursor: pointer;
-}
-#side button:hover:not(:disabled) { background: rgba(233, 237, 242, 0.2); }
-#side button:disabled { opacity: 0.4; cursor: default; }
-#side input, #side textarea {
-  box-sizing: border-box; padding: 4px 8px; background: rgba(0, 0, 0, 0.25); border: 1px solid var(--line); border-radius: 4px;
-  color: var(--ink); font: inherit; outline: none;
-}
-#side input:focus, #side textarea:focus { border-color: rgba(233, 237, 242, 0.4); }
-#side textarea { width: 100%; resize: vertical; }
 .hint { color: var(--muted); margin: 4px 0; }
 .error { color: #ff8a7a; margin: 4px 0; }
-.error:empty { display: none; }
 
-.target { padding: 7px 0; border-bottom: 1px solid var(--line); }
-.target .name { display: flex; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
-.target .name span { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.target .acts { display: flex; gap: 6px; margin-top: 5px; }
-.target input { width: 72px; }
+#operate {
+  position: fixed; right: 12px; bottom: 10px; z-index: 2;
+  padding: 7px 12px; background: var(--panel); backdrop-filter: blur(10px);
+  border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font: inherit; cursor: pointer;
+}
+#operate:hover { border-color: rgba(233, 237, 242, 0.4); }
 
-.neuron { padding: 8px 0 4px; border-bottom: 1px solid var(--line); }
-.neuron > span { display: block; color: var(--muted); font-size: 12px; margin-top: 6px; }
-.neuron .words, .neuron .strip { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px; }
-.neuron .words b { font-weight: 400; padding: 1px 5px; border-radius: 3px; background: rgba(0, 0, 0, 0.3); white-space: pre; }
-.neuron .strip b { font-weight: 400; padding: 1px 2px; border-radius: 2px; white-space: pre; }
-.neuron .norms { margin-top: 8px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-
-.prompt { display: flex; gap: 6px; align-items: flex-start; margin-top: 12px; }
-.prompt textarea { flex: 1; }
-#output { margin-top: 8px; }
-.next { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
-.kl { font-variant-numeric: tabular-nums; }
-.bars { width: 100%; border-collapse: collapse; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.bars td { padding: 1px 0; }
-.bars .tok { width: 1%; max-width: 110px; padding-right: 8px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
-.bars .bar { position: relative; height: 14px; }
-.bars .bar i { position: absolute; left: 0; height: 5px; border-radius: 2px; }
-.bars .bar .b { top: 2px; background: rgba(233, 237, 242, 0.3); }
-.bars .bar .a { top: 8px; background: var(--warm); }
-.bars .p { width: 1%; padding-left: 8px; text-align: right; color: var(--muted); white-space: nowrap; }
-.cont { display: grid; gap: 6px; margin-top: 8px; }
-.cont span { color: var(--muted); font-size: 12px; }
-.cont p { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.cont .after { color: #ffd2b0; }
-
-.edits-head { display: flex; align-items: center; gap: 6px; margin-top: 14px; color: var(--muted); font-size: 12px; }
-.edits-head span { flex: 1; }
-#edits { margin: 4px 0 0; padding-left: 20px; }
-#edits li { padding: 2px 0; }
-#edits li.hint { list-style: none; margin-left: -20px; }
-
-#agent { padding: 10px 12px; border-bottom: 1px solid var(--line); }
-#agent p { margin: 0 0 8px; color: var(--muted); }
-#agent #agent-prompt { padding: 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.3); color: var(--ink); font-size: 12px; user-select: all; }
 /* ---------- neuron view ---------- */
 
 #neurons {
-  position: fixed; top: 52px; left: 0; right: 364px; bottom: 40px; z-index: 1; padding-left: 12px;
+  position: fixed; top: 52px; left: 0; right: 12px; bottom: 48px; z-index: 1; padding-left: 12px;
   display: grid; grid-template-columns: 28px minmax(0, 1fr); background: var(--bg);
 }
 #neurons[hidden] { display: none; }
 #neuron-layers { display: flex; flex-direction: column; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 #neuron-layers span { flex: 1; display: flex; align-items: center; justify-content: flex-end; padding-right: 6px; min-height: 0; overflow: hidden; }
-#neuron-map { position: static; width: 100%; height: 100%; cursor: pointer; }
+#neuron-map { position: static; width: 100%; height: 100%; }
 #neurons .hint { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; }
 #neurons .hint[hidden] { display: none; }
 #neuron-tip {

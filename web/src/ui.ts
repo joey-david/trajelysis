@@ -1,4 +1,4 @@
-// The few controls around the map: where you are, what is under the cursor, search, and download progress.
+// The few controls around the map: where you are, what is under the cursor, search, and whether tiles are still on their way.
 
 import { type Frame, type Layout, labelOf, pieceSize } from "./layout";
 import { cellRect, formatValue } from "./overlay";
@@ -83,17 +83,33 @@ export class Ui {
     }, 120);
   }
 
+  /** The button that copies a prompt for Claude Code, Codex or agy: where Loupe is and where its guide is. */
+  operate(): void {
+    const button = $<HTMLButtonElement>("#operate"), label = button.textContent;
+    const prompt = () => `Loupe is running at ${location.origin} with ${this.s.model.ref} open, and I'm watching it in my browser. ` +
+      `Read ${location.origin}/agent.md with curl and follow it to inspect and edit the model through Loupe's HTTP API. ` +
+      `Then tell me you're connected and wait for my request.`;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(prompt());
+        button.textContent = "Copied: paste it into your agent";
+      } catch {
+        button.textContent = "Could not copy";
+      }
+      setTimeout(() => { button.textContent = label; }, 2000);
+    });
+  }
+
+  /** A moving line along the bottom while the server is still reading or making tiles. */
   async progress(): Promise<void> {
     const bar = $("#progress");
     for (;;) {
       try {
         const p = await (await fetch("/api/progress")).json();
-        const done = p.bytes / p.total;
-        bar.style.setProperty("--done", String(done));
-        bar.title = `${compact(p.bytes)}B of ${compact(p.total)}B ready`;
-        if (done >= 1) { bar.hidden = true; return; }
+        bar.classList.toggle("on", p.jobs + p.reads > 0);
+        bar.title = `${p.jobs} tiles waiting, ${p.reads} reads in flight`;
       } catch { /* server restarting */ }
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, 500));
     }
   }
 

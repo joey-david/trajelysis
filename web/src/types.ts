@@ -38,6 +38,7 @@ export function matrixShape(shape: number[]): [number, number] {
   return [shape.slice(0, -1).reduce((a, b) => a * b, 1), shape[shape.length - 1]];
 }
 
+/** The level at which the whole tensor is one texel (as on the server), so tensors seen small cost little. */
 export function topLevel(rows: number, cols: number): number {
-  return Math.max(0, Math.ceil(Math.log2(Math.max(rows, cols) / TILE)));
+  return Math.max(0, Math.ceil(Math.log2(Math.max(rows, cols))));
 }

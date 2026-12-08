@@ -40,41 +40,11 @@ export async function watchState(): Promise<void> {
   }
 }
 
-let busy = 0;
-const busyListeners: ((n: number) => void)[] = [];
-export const onBusy = (f: (n: number) => void) => busyListeners.push(f);
-const setBusy = (d: number) => { busy += d; busyListeners.forEach((f) => f(busy)); };
-
 /** Call a tool; the new state is published before the result is returned. Errors carry the server's message. */
 export async function tool<T = unknown>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-  setBusy(1);
-  try {
-    const r = await fetch(`/api/tools/${name}?state=1`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) });
-    const body = await r.json();
-    if (!r.ok) throw new Error(body.detail ?? r.statusText);
-    publish(body.state);
-    return body.result as T;
-  } finally {
-    setBusy(-1);
-  }
-}
-
-export interface RunResult {
-  rows: { token: string; before: number; after: number }[];
-  kl: number;
-  before: string;
-  after: string;
-  tokens: string[];
-}
-
-export interface NeuronInfo {
-  layer: number;
-  neuron: number;
-  promotes: [string, number][];
-  suppresses: [string, number][];
-  down_norm: number;
-  gate_norm: number;
-  up_norm: number;
-  tokens?: string[];
-  acts?: number[];
+  const r = await fetch(`/api/tools/${name}?state=1`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) });
+  const body = await r.json();
+  if (!r.ok) throw new Error(body.detail ?? r.statusText);
+  publish(body.state);
+  return body.result as T;
 }

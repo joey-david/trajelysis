@@ -135,8 +135,13 @@ export class MapScene {
     const src = found ? { key: found.key, tile: found.tile, level, ty, tx } : fallback;
     const dist = Math.max(this.box.distanceToPoint(cam.position), 1e-9);
     const finer = level > 0 && (2 ** level * this.focal) / dist > 1.5; // a texel is 2^level weights wide
-    // Ask for tiles that will be drawn, for coarse ones while nothing covers this region, and for edited ones.
-    if (!found?.fresh && (!finer || !src || found)) this.want.push({ tensor: p.tensor, level, y: ty, x: tx, priority: -level * 1e12 + dist });
+    // Ask for tiles that will be drawn and for edited ones; while nothing at all covers this region, also for a
+    // preview three levels coarser, which costs an eighth of the reads and arrives first.
+    if (!found?.fresh && (!finer || found)) this.want.push({ tensor: p.tensor, level, y: ty, x: tx, priority: -level * 1e12 + dist });
+    if (!finer && !src) {
+      const up = Math.min(level + 3, topLevel(p.rows, p.cols)), d = up - level;
+      if (up > level) this.want.push({ tensor: p.tensor, level: up, y: ty >> d, x: tx >> d, priority: -up * 1e12 + dist });
+    }
     if (finer) {
       for (const [dy, dx] of CHILDREN) this.visit(cam, o, p, piece, index, level - 1, 2 * ty + dy, 2 * tx + dx, src);
     } else if (src) {

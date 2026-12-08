@@ -10,15 +10,10 @@ export class NeuronView {
   private scale = 1;
   private canvas = $<HTMLCanvasElement>("#neuron-map");
   private hint = $("#neurons .hint");
-  onPick: (layer: number, neuron: number) => void = () => {};
 
   constructor() {
     this.canvas.addEventListener("pointermove", (e) => this.hover(e));
     this.canvas.addEventListener("pointerleave", () => { $("#neuron-tip").hidden = true; });
-    this.canvas.addEventListener("click", (e) => {
-      const at = this.at(e);
-      if (at) this.onPick(at.layer, at.neuron);
-    });
     addEventListener("resize", () => this.draw());
   }
 
