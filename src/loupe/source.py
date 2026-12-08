@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
-from huggingface_hub import HfFileSystem, hf_hub_download, model_info
+from huggingface_hub import HfFileSystem, constants, hf_hub_download, model_info
 
 DTYPES = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
 
@@ -44,8 +44,19 @@ class Source:
             self.root = Path(ref).expanduser().resolve()
             self.revision = "local"
         else:
-            self.revision = model_info(ref, revision=revision).sha
+            self.revision = self._resolve(ref, revision)
             self.fs = HfFileSystem()
+
+    @staticmethod
+    def _resolve(ref: str, revision: str | None) -> str:
+        """The commit to read: asked of the hub, or, when the hub cannot be reached, the one cached last."""
+        try:
+            return model_info(ref, revision=revision).sha
+        except Exception:
+            cached = Path(constants.HF_HUB_CACHE) / f"models--{ref.replace('/', '--')}" / "refs" / (revision or "main")
+            if cached.exists():
+                return cached.read_text().strip()
+            raise
 
     @property
     def key(self) -> str:
@@ -74,8 +85,10 @@ class Source:
         return Path(hf_hub_download(self.ref, filename, revision=self.revision))
 
     def read(self, filename: str, start: int, length: int) -> bytes:
-        if self.local:
-            with open(self.root / filename, "rb") as f:
+        """A byte range of a file: from disk when the file is here, else by an HTTP range request."""
+        here = self.local_path(filename)
+        if here is not None:
+            with open(here, "rb") as f:
                 f.seek(start)
                 return f.read(length)
         return self.fs.cat_file(f"{self.ref}@{self.revision}/{filename}", start=start, end=start + length)

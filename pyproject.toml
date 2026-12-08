@@ -16,6 +16,8 @@ dependencies = [
   "huggingface_hub>=1.0",
   "fastapi>=0.110",
   "uvicorn>=0.29",
+  "anthropic>=2.18.0",
+  "mcp>=2.3.0",
 ]
 
 [project.optional-dependencies]
@@ -23,6 +25,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 loupe = "loupe.cli:main"
+loupe-mcp = "loupe.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
