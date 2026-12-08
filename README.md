@@ -122,10 +122,12 @@ for models without a reasoning span.
 
 ## The viewer
 
-* **Findings**: the run's results as statements with their evidence.
-* **Traces**: one trace against its *futures river*, the share of resampled continuations reaching each answer
-  over the reasoning, with the four clocks, forks, and token entropy underneath. Click any step to read the
-  continuations sampled from there.
-* **Latent paths**: hidden states of every trace of a problem in a shared 3-D projection, coloured by
-  commitment.
-* **Compare runs**: the same measurements, one colour per model.
+`trajelysis web` serves the analysed runs on your machine and opens them in the browser. It shows one page at a
+time; a contents rail lists them, and the left and right arrow keys step through them.
+
+* **Summary**: what the run measured, and each finding's heading as a link.
+* **Findings**: one figure or table per page, headed by what it shows, with a numbered caption.
+* **Problems**: a sortable table of every problem. A problem's page shows one trace at a time in three views:
+  its *futures river* (the share of resampled continuations reaching each answer, with the four clocks, forks,
+  phases and token entropy) read cut by cut, its full text split at the cuts, and its path through hidden states.
+* **All runs**: the same measurements side by side when the viewer opens several runs.

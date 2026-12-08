@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Trajelysis</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M2 26 C10 26 12 6 30 6' stroke='%2313795B' stroke-width='4' fill='none'/%3E%3Cpath d='M2 26 C12 26 16 18 30 18' stroke='%23D2551E' stroke-width='4' fill='none'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M3 27 C11 27 13 7 29 7' stroke='%231b9e77' stroke-width='3.5' fill='none'/%3E%3Cpath d='M3 27 C13 27 17 19 29 19' stroke='%23d95f02' stroke-width='3.5' fill='none'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=STIX+Two+Text:ital,wght@0,400;0,600;1,400&display=swap">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
   <link rel="stylesheet" href="app.css">
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
@@ -16,24 +16,18 @@
   <script type="module" src="js/main.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <a class="wordmark" href="#/" aria-label="Trajelysis home">
-      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 26 C10 26 12 6 30 6"/><path d="M2 26 C12 26 16 18 30 18"/></svg>
-      <span>Trajelysis</span>
+  <header class="masthead">
+    <button type="button" id="contents-toggle" class="contents-toggle" aria-controls="contents">Contents</button>
+    <a class="wordmark" href="#/">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 27 C11 27 13 7 29 7"/><path d="M3 27 C13 27 17 19 29 19"/></svg>
+      Trajelysis
     </a>
-    <nav class="views" aria-label="Views">
-      <a href="#/" data-view="atlas">Findings</a>
-      <a href="#/trace" data-view="trace">Traces</a>
-      <a href="#/latent" data-view="latent">Latent paths</a>
-      <a href="#/compare" data-view="compare" hidden>Compare runs</a>
-    </nav>
-    <p class="run-id" id="run-id"></p>
+    <label class="run-picker"><span>Run</span><select id="run"></select></label>
   </header>
-
-  <main id="app" tabindex="-1">
-    <p class="loading">Loading run…</p>
-  </main>
-
-  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <div class="shell">
+    <nav class="contents" id="contents" aria-label="Contents"></nav>
+    <main id="page" tabindex="-1"><p class="loading">Loading…</p></main>
+  </div>
+  <div id="tip" class="tip" role="tooltip" hidden></div>
 </body>
 </html>

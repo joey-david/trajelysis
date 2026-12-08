@@ -1,4 +1,7 @@
-// Small SVG toolkit: scales, axes and the charts Trajelysis draws.
+// SVG charts. Every chart draws into the same frame (plot), so axes, ticks, type and labels match across
+// the viewer; mount() redraws a chart whenever its box changes width.
+
+import { CLOCKS, PHASES, escapeHtml } from "./util.js";
 
 const NS = "http://www.w3.org/2000/svg";
 
@@ -21,264 +24,257 @@ export const scale = (d0, d1, r0, r1) => {
   return f;
 };
 
-export function frame(container, width, height, margin) {
-  container.replaceChildren();
-  const svg = el("svg", { viewBox: `0 0 ${width} ${height}`, role: "img" });
-  container.append(svg);
-  return {
-    svg,
-    x0: margin.left, x1: width - margin.right,
-    y0: height - margin.bottom, y1: margin.top,
-  };
-}
-
-export function axisX(f, x, ticks, fmt, label) {
-  const g = el("g", { class: "axis" });
-  g.append(el("line", { x1: f.x0, x2: f.x1, y1: f.y0, y2: f.y0 }));
-  // On narrow charts, label every other tick so labels never collide.
-  const step = ticks.length > 1 && Math.abs(x(ticks[1]) - x(ticks[0])) < 48 ? 2 : 1;
-  ticks.forEach((t, i) => {
-    g.append(el("line", { x1: x(t), x2: x(t), y1: f.y0, y2: f.y0 + 4 }));
-    if (i % step === 0) g.append(text(x(t), f.y0 + 17, fmt(t), { "text-anchor": "middle" }));
-  });
-  if (label) g.append(text((f.x0 + f.x1) / 2, f.y0 + 36, label, { class: "axis-title", "text-anchor": "middle" }));
-  f.svg.append(g);
-}
-
-export function axisY(f, y, ticks, fmt, label, grid = true) {
-  const g = el("g", { class: "axis" });
-  for (const t of ticks) {
-    if (grid) g.append(el("line", { class: "gridline", x1: f.x0, x2: f.x1, y1: y(t), y2: y(t) }));
-    g.append(text(f.x0 - 8, y(t) + 4, fmt(t), { "text-anchor": "end" }));
-  }
-  if (label) g.append(text(f.x0 - 44, (f.y0 + f.y1) / 2, label, {
-    class: "axis-title", "text-anchor": "middle", transform: `rotate(-90 ${f.x0 - 44} ${(f.y0 + f.y1) / 2})`,
-  }));
-  f.svg.append(g);
-}
-
-export const path = (points) =>
-  points.filter(([, y]) => y !== null && Number.isFinite(y)).map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join("");
-
-export const pct = (v) => `${Math.round(v * 100)}%`;
-
-// A tiny inline line for lists: values in [0, 1] against positions in [0, 1].
-export function sparkline(fracs, values, color, width = 92, height = 22) {
-  const x = scale(0, 1, 1, width - 1), y = scale(0, 1, height - 2, 2);
-  const svg = el("svg", { viewBox: `0 0 ${width} ${height}`, "aria-hidden": "true" });
-  svg.append(el("line", { x1: 0, x2: width, y1: y(0.8), y2: y(0.8), stroke: "var(--rule-2)", "stroke-dasharray": "2 2" }));
-  svg.append(el("path", { d: path(fracs.map((f, i) => [x(f), y(values[i])])), fill: "none", stroke: color, "stroke-width": 1.6 }));
-  return svg;
-}
-
-/* The futures river: the share of resampled continuations reaching each
-   answer, stacked over token time, with the decision clocks drawn on top. */
-export function river(container, trace, opts) {
-  const { classColor, classOrder, onCut, activeCut, clockLabels, height = 300 } = opts;
-  const width = Math.max(340, container.clientWidth || 900);
-  const f = frame(container, width, height, { top: 34, right: 16, bottom: 44, left: 52 });
-  const cuts = trace.cuts;
-  const end = trace.span_end || 1;
-  const x = scale(0, end, f.x0, f.x1);
-  const y = scale(0, 1, f.y0, f.y1);
-  f.svg.classList.add("river");
-  f.svg.setAttribute("aria-label", "Share of resampled continuations reaching each answer, across the reasoning");
-
-  axisY(f, y, [0, 0.25, 0.5, 0.75, 1], pct, "Futures", false);
-  const ticks = niceTicks(0, end, 6);
-  axisX(f, x, ticks, (t) => (t >= 1000 ? `${(t / 1000).toFixed(t % 1000 ? 1 : 0)}k` : t), "Reasoning tokens");
-
-  // Stack classes bottom-up in the given order; interpolate linearly between cuts.
-  const base = cuts.map(() => 0);
-  const bands = el("g");
-  for (const c of classOrder) {
-    const lower = base.slice();
-    const upper = cuts.map((cut, i) => (base[i] += cut.dist[c] || 0));
-    if (upper.every((u, i) => u - lower[i] < 1e-6)) continue;
-    const top = cuts.map((cut, i) => [x(cut.pos), y(upper[i])]);
-    const bottom = cuts.map((cut, i) => [x(cut.pos), y(lower[i])]).reverse();
-    const d = path(top) + path(bottom).replace(/^M/, "L") + "Z";
-    const band = el("path", { d, fill: classColor(c), class: "band", "data-class": c });
-    bands.append(band);
-  }
-  f.svg.append(bands);
-
-  for (const cut of cuts) f.svg.append(el("line", { class: "cut-tick", x1: x(cut.pos), x2: x(cut.pos), y1: f.y0, y2: f.y1 }));
-
-  // Forced-answer readout: share of forced answers equal to the final answer.
-  for (const cut of cuts) {
-    const v = cut.forced_dist[trace.final] ?? 0;
-    f.svg.append(el("circle", { class: "forced-dot", cx: x(cut.pos), cy: y(v), r: 3.2 }));
-  }
-  // Hidden-state forecast of commitment to the final answer.
-  if (cuts[0].latent_p_final !== undefined) {
-    f.svg.append(el("path", { class: "forecast", d: path(cuts.map((cut) => [x(cut.pos), y(cut.latent_p_final)])) }));
-  }
-
-  // Significant forks: a small notch above the plot between the two cuts.
-  for (const fork of trace.forks.filter((k) => k.significant)) {
-    const mid = (x(cuts[fork.from].pos) + x(cuts[fork.from + 1].pos)) / 2;
-    f.svg.append(el("path", { class: "fork-mark", d: `M${mid - 5},${f.y1 - 14} L${mid + 5},${f.y1 - 14} L${mid},${f.y1 - 6}Z` }));
-  }
-
-  // Clocks: vertical rules with labels, staggered so they never collide.
-  const placed = [];
-  for (const [key, label] of clockLabels) {
-    const clock = trace.clocks[key];
-    if (!clock) continue;
-    const cx = x(clock.pos);
-    let row = 0;
-    while (placed.some((p) => p.row === row && Math.abs(p.x - cx) < 70)) row++;
-    placed.push({ x: cx, row });
-    const g = el("g", { class: `clock ${label.toLowerCase()}` });
-    g.append(el("line", { x1: cx, x2: cx, y1: f.y0, y2: f.y1 - 2 - row * 13 }));
-    // Near the right edge, set the label to the left of its rule.
-    const right = cx > f.x1 - 70;
-    g.append(text(right ? cx - 4 : cx + 4, f.y1 - 4 - row * 13, label, { "text-anchor": right ? "end" : "start" }));
-    f.svg.append(g);
-  }
-
-  if (activeCut !== undefined && activeCut !== null && cuts[activeCut]) {
-    const ax = x(cuts[activeCut].pos);
-    f.svg.append(el("line", { class: "active-cut", x1: ax, x2: ax, y1: f.y0 + 6, y2: f.y1 }));
-    f.svg.append(el("path", { class: "active-cut-head", d: `M${ax - 5},${f.y0 + 12} L${ax + 5},${f.y0 + 12} L${ax},${f.y0 + 5}Z` }));
-  }
-
-  // Hit areas: each cut owns the span up to the next one.
-  cuts.forEach((cut, i) => {
-    const a = i ? (x(cuts[i - 1].pos) + x(cut.pos)) / 2 : f.x0;
-    const b = i < cuts.length - 1 ? (x(cut.pos) + x(cuts[i + 1].pos)) / 2 : f.x1;
-    const hit = el("rect", { class: "cut-hit", x: a, y: f.y1, width: Math.max(b - a, 1), height: f.y0 - f.y1, "data-cut": i });
-    hit.addEventListener("click", () => onCut?.(i));
-    hit.addEventListener("mousemove", (e) => opts.onHover?.(e, i));
-    hit.addEventListener("mouseleave", () => opts.onHover?.(null));
-    f.svg.append(hit);
-  });
-  return f;
-}
-
-// Token entropy under the river: a seismograph of local uncertainty.
-export function seismograph(container, trace, height = 70) {
-  const width = Math.max(340, container.clientWidth || 900);
-  const f = frame(container, width, height, { top: 6, right: 16, bottom: 18, left: 52 });
-  const pts = trace.token_entropy || [];
-  if (!pts.length) return;
-  const x = scale(0, trace.span_end || 1, f.x0, f.x1);
-  const max = Math.max(1, ...pts.map((p) => p[1]));
-  const y = scale(0, max, f.y0, f.y1);
-  const d = pts.filter((p) => p[0] <= trace.span_end).map(([i, v]) => `M${x(i).toFixed(1)},${f.y0}V${y(v).toFixed(1)}`).join("");
-  f.svg.append(el("path", { d, stroke: "var(--ink-3)", "stroke-width": 1, fill: "none" }));
-  f.svg.append(text(f.x0 - 8, f.y1 + 10, "Token", { class: "mark-label", "text-anchor": "end" }));
-  f.svg.append(text(f.x0 - 8, f.y1 + 23, "entropy", { class: "mark-label", "text-anchor": "end" }));
-}
-
 export function niceTicks(a, b, n) {
-  const span = b - a;
+  const span = b - a || 1;
   const step = Math.pow(10, Math.floor(Math.log10(span / n)));
   const err = (n / span) * step;
-  const mult = err <= 0.15 ? 10 : err <= 0.35 ? 5 : err <= 0.75 ? 2 : 1;
-  const s = step * mult;
+  const s = step * (err <= 0.15 ? 10 : err <= 0.35 ? 5 : err <= 0.75 ? 2 : 1);
   const out = [];
   for (let t = Math.ceil(a / s) * s; t <= b + 1e-9; t += s) out.push(Math.round(t * 1e6) / 1e6);
   return out;
 }
 
-/* Mean curves against the fraction of reasoning done. */
-export function curves(container, series, opts = {}) {
-  const width = Math.max(340, container.clientWidth || 760);
-  const height = opts.height || 300;
-  const f = frame(container, width, height, { top: 16, right: 20, bottom: 48, left: 56 });
-  const x = scale(0, 1, f.x0, f.x1);
-  const y = scale(opts.yMin ?? 0, opts.yMax ?? 1, f.y0, f.y1);
-  axisY(f, y, opts.yTicks || [0, 0.25, 0.5, 0.75, 1], opts.yFmt || pct, opts.yLabel);
-  axisX(f, x, [0, 0.2, 0.4, 0.6, 0.8, 1], pct, opts.xLabel || "Share of reasoning done");
-  for (const s of series) {
-    const n = s.values.length;
-    const pts = s.values.map((v, i) => [x((i + 0.5) / n), v === null ? null : y(v)]);
-    f.svg.append(el("path", { d: path(pts), fill: "none", stroke: s.color, "stroke-width": s.width || 2.2, "stroke-dasharray": s.dash }));
-    for (const [px, py] of pts) if (py !== null) f.svg.append(el("circle", { cx: px, cy: py, r: 2.6, fill: s.color }));
-  }
-  return f;
-}
+const pct = (v) => `${Math.round(v * 100)}%`;
+const tokens = (t) => (t >= 1000 ? `${(t / 1000).toFixed(t % 1000 ? 1 : 0)}k` : `${t}`);
+const path = (points) =>
+  points.filter(([, y]) => y !== null && Number.isFinite(y)).map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join("");
+// Width of a label in the 12px chart face, near enough to reserve room for it.
+const labelWidth = (s) => 6.9 * String(s).length;
 
-export function layerProfile(container, series, opts) {
-  const width = Math.max(340, container.clientWidth || 760);
-  const f = frame(container, width, 300, { top: 16, right: 20, bottom: 48, left: 56 });
-  const n = opts.layers;
-  const x = scale(0, n - 1, f.x0, f.x1);
-  const y = scale(opts.yMin, 1, f.y0, f.y1);
-  axisY(f, y, niceTicks(opts.yMin, 1, 5), (v) => v.toFixed(1), opts.yLabel);
-  axisX(f, x, niceTicks(0, n - 1, 8), (v) => v, "Layer");
-  for (const h of (opts.hlines || []).filter((h) => Number.isFinite(h.value))) {
-    f.svg.append(el("line", { x1: f.x0, x2: f.x1, y1: y(h.value), y2: y(h.value), stroke: h.color, "stroke-dasharray": h.dash || "4 3", "stroke-width": 1.4 }));
-    f.svg.append(text(f.x1, y(h.value) - 5, h.label, { class: "mark-label", "text-anchor": "end", fill: h.color }));
-  }
-  for (const s of series) {
-    const pts = s.values.map((v, i) => [x(i), Number.isFinite(v) ? y(Math.max(v, opts.yMin)) : null]);
-    f.svg.append(el("path", { d: path(pts), fill: "none", stroke: s.color, "stroke-width": 2.2, "stroke-dasharray": s.dash }));
-  }
-  return f;
-}
-
-/* General x/y lines; each series is {xs, ys, color, dash, label}. */
-export function lines(container, series, opts = {}) {
-  const width = Math.max(340, container.clientWidth || 760);
-  const f = frame(container, width, opts.height || 280, { top: 16, right: 20, bottom: 48, left: 56 });
-  const [xMin, xMax] = opts.x || [0, 1];
-  const [yMin, yMax] = opts.y || [0, 1];
-  const x = scale(xMin, xMax, f.x0, f.x1), y = scale(yMin, yMax, f.y0, f.y1);
-  axisY(f, y, opts.yTicks || niceTicks(yMin, yMax, 5), opts.yFmt || pct, opts.yLabel);
-  axisX(f, x, opts.xTicks || niceTicks(xMin, xMax, 5), opts.xFmt || pct, opts.xLabel);
-  for (const s of series) {
-    const pts = s.xs.map((v, i) => [x(v), Number.isFinite(s.ys[i]) ? y(Math.max(yMin, Math.min(yMax, s.ys[i]))) : null]);
-    f.svg.append(el("path", { d: path(pts), fill: "none", stroke: s.color, "stroke-width": s.width || 2.2, "stroke-dasharray": s.dash }));
-  }
-  return f;
-}
-
-export const PHASES = [
-  ["undecided", "Undecided", "var(--phase-undecided)", "futures not settled, forced answer not the final one"],
-  ["tentative", "Tentative", "var(--phase-tentative)", "a forced answer already gives the final answer, but the futures have not settled"],
-  ["computing", "Computing", "var(--phase-computing)", "futures have settled on the final answer, but a forced answer does not give it yet"],
-  ["performative", "Performative", "var(--phase-performative)", "futures have settled and a forced answer already gives the final answer"],
-];
-
-// What each stretch of reasoning is doing, aligned under the river.
-export function phaseStrip(container, trace, height = 30) {
-  const width = Math.max(340, container.clientWidth || 900);
-  const f = frame(container, width, height, { top: 4, right: 16, bottom: 8, left: 52 });
-  const x = scale(0, trace.span_end || 1, f.x0, f.x1);
-  const color = Object.fromEntries(PHASES.map(([k, , c]) => [k, c]));
-  trace.cuts.forEach((cut, i) => {
-    const end = i + 1 < trace.cuts.length ? trace.cuts[i + 1].pos : trace.span_end;
-    if (end <= cut.pos) return;
-    f.svg.append(el("rect", { x: x(cut.pos), y: f.y1, width: Math.max(x(end) - x(cut.pos) - 1, 0.5), height: f.y0 - f.y1,
-      fill: color[trace.phases[i]], rx: 2 }));
+// Draw now at the box's width, and again whenever that width changes.
+export function mount(box, draw) {
+  box.observer?.disconnect();  // a redraw with new options replaces the old one
+  let width = 0;
+  box.observer = new ResizeObserver(() => {
+    const w = Math.floor(box.clientWidth);
+    if (w > 0 && w !== width) { width = w; draw(w); }
   });
-  f.svg.append(text(f.x0 - 8, (f.y0 + f.y1) / 2 + 4, "Phase", { class: "mark-label", "text-anchor": "end" }));
+  box.observer.observe(box);
 }
 
-// One stacked bar per group: share of reasoning tokens in each phase.
-export function phaseBars(container, groups) {
-  const width = Math.max(340, container.clientWidth || 760);
-  // Left margin fits the longest label (about 6.5 px per character at the label size).
-  const left = Math.min(180, 16 + 6.5 * Math.max(...groups.map(([label]) => label.length)));
-  const rowH = 34, f = frame(container, width, groups.length * (rowH + 14) + 30, { top: 6, right: 20, bottom: 24, left });
-  const x = scale(0, 1, f.x0, f.x1);
-  groups.forEach(([label, shares], i) => {
-    const y = f.y1 + i * (rowH + 14);
-    f.svg.append(text(f.x0 - 10, y + rowH / 2 + 4, label, { class: "axis-title", "text-anchor": "end" }));
-    let acc = 0;
-    for (const [key, , color] of PHASES) {
-      const w = shares[key] || 0;
-      if (w > 0) {
-        f.svg.append(el("rect", { x: x(acc), y, width: Math.max(x(acc + w) - x(acc) - 1, 0.5), height: rowH, fill: color, rx: 3 }));
-        if (w > 0.06) f.svg.append(text(x(acc + w / 2), y + rowH / 2 + 4, pct(w), { "text-anchor": "middle", class: `bar-label ${key}` }));
-      }
-      acc += w;
+/* The frame: a left axis (or named rows), a bottom axis with outward ticks, faint gridlines, and room
+   on the right for labels at line ends. `under` leaves a band between the plot and the x axis for
+   tracks aligned with it, such as a trace's phases. */
+export function plot(box, width, o) {
+  const cats = o.cats;
+  const left = o.left ?? (cats ? 14 + Math.max(...cats.map(labelWidth)) : o.yLabel ? 66 : 46);
+  const m = { top: o.top ?? 14, right: o.right ?? 18, bottom: (o.xLabel ? 52 : 32) + (o.under || 0), left };
+  const height = o.height ?? (cats
+    ? m.top + m.bottom + cats.length * (o.rowHeight ?? 38)
+    : Math.round(Math.max(260, Math.min(420, width * 0.5))) + (o.under || 0));
+  box.replaceChildren();
+  const svg = el("svg", { viewBox: `0 0 ${width} ${height}`, width, height, class: "plot", role: "img", "aria-label": o.label });
+  box.append(svg);
+  const p = { svg, width, height, x0: m.left, x1: width - m.right, y1: m.top, y0: height - m.bottom };
+  p.axisY = p.y0 + (o.under || 0);
+  p.x = scale(o.x[0], o.x[1], p.x0, p.x1);
+  const grid = el("g", { class: "grid" }), axes = el("g", { class: "axis" });
+
+  if (cats) {
+    const band = (p.y0 - p.y1) / cats.length;
+    p.row = (i) => p.y1 + band * (i + 0.5);
+    cats.forEach((c, i) => {
+      grid.append(el("line", { x1: p.x0, x2: p.x1, y1: p.row(i), y2: p.row(i) }));
+      axes.append(text(p.x0 - 12, p.row(i) + 4, c, { "text-anchor": "end", class: "cat" }));
+    });
+  } else {
+    p.y = scale(o.y[0], o.y[1], p.y0, p.y1);
+    for (const t of o.yTicks ?? niceTicks(o.y[0], o.y[1], 5)) {
+      if (o.grid !== false) grid.append(el("line", { x1: p.x0, x2: p.x1, y1: p.y(t), y2: p.y(t) }));
+      axes.append(el("line", { x1: p.x0 - 5, x2: p.x0, y1: p.y(t), y2: p.y(t) }));
+      axes.append(text(p.x0 - 9, p.y(t) + 4, (o.yFmt ?? pct)(t), { "text-anchor": "end" }));
+    }
+    axes.append(el("line", { class: "spine", x1: p.x0, x2: p.x0, y1: p.y0 + 0.5, y2: p.y1 }));
+    if (o.yLabel) {
+      const cy = (p.y0 + p.y1) / 2;
+      axes.append(text(15, cy, o.yLabel, { class: "title", "text-anchor": "middle", transform: `rotate(-90 15 ${cy})` }));
+    }
+  }
+
+  const xTicks = o.xTicks ?? niceTicks(o.x[0], o.x[1], Math.max(3, Math.min(8, Math.floor((p.x1 - p.x0) / 90))));
+  // Label every other tick when labels would crowd.
+  const every = xTicks.length > 1 && p.x(xTicks[1]) - p.x(xTicks[0]) < 46 ? 2 : 1;
+  axes.append(el("line", { class: "spine", x1: p.x0, x2: p.x1, y1: p.axisY, y2: p.axisY }));
+  xTicks.forEach((t, i) => {
+    axes.append(el("line", { x1: p.x(t), x2: p.x(t), y1: p.axisY, y2: p.axisY + 5 }));
+    if (i % every === 0) axes.append(text(p.x(t), p.axisY + 19, (o.xFmt ?? pct)(t), { "text-anchor": "middle" }));
+  });
+  if (o.xLabel) axes.append(text((p.x0 + p.x1) / 2, p.axisY + 43, o.xLabel, { class: "title", "text-anchor": "middle" }));
+  svg.append(grid, axes);
+  return p;
+}
+
+// A key under a chart, for when labels cannot sit on the marks themselves.
+export function key(entries) {
+  const div = document.createElement("div");
+  div.className = "key";
+  div.innerHTML = entries.map(({ label, color, dash, shape = "line" }) =>
+    `<span><i class="sw ${shape}${dash ? " dash" : ""}" style="--c:${color}"></i>${label}</span>`).join("");
+  return div;
+}
+
+/* Lines; each series is {xs, ys, color, label, dash, dots}. Labels sit at the line ends, pushed apart
+   so they never overlap; on narrow charts they move to a key. `rules` are labelled horizontal lines. */
+export function lineChart(box, o, series) {
+  mount(box, (width) => {
+    const labelled = series.filter((s) => s.label);
+    const rules = o.rules || [];
+    const direct = width >= 600 && labelled.length > 0;
+    const right = direct ? 22 + Math.max(...[...labelled, ...rules].map((s) => labelWidth(s.label))) : 18;
+    const p = plot(box, width, { ...o, right });
+    const clampY = (v) => Math.max(o.y[0], Math.min(o.y[1], v));
+    // Reference lines are labelled with the series when labels sit at the line ends, else just above their right end.
+    const ends = [];
+    for (const r of rules) {
+      p.svg.append(el("line", { class: "rule", x1: p.x0, x2: p.x1, y1: p.y(r.y), y2: p.y(r.y), stroke: r.color, "stroke-dasharray": r.dash ?? "2 3" }));
+      if (direct) ends.push({ s: { label: r.label, color: "var(--ink-3)" }, y: p.y(r.y), rule: true });
+      else p.svg.append(text(p.x1 - 4, p.y(r.y) - 6, r.label, { class: "note", "text-anchor": "end" }));
+    }
+    for (const s of series) {
+      const pts = s.xs.map((x, i) => [p.x(x), Number.isFinite(s.ys[i]) ? p.y(clampY(s.ys[i])) : null]);
+      p.svg.append(el("path", { class: "line", d: path(pts), stroke: s.color, "stroke-dasharray": s.dash, "stroke-width": s.width }));
+      if (s.dots) for (const [x, y] of pts) if (y !== null) p.svg.append(el("circle", { cx: x, cy: y, r: 3, fill: s.color }));
+      const last = pts.findLast(([, y]) => y !== null);
+      if (s.label && last) ends.push({ s, x: last[0], y: last[1] });
+    }
+    if (direct) {
+      ends.sort((a, b) => a.y - b.y);
+      for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 15);
+      const overflow = ends.length ? ends.at(-1).y - p.y0 : 0;
+      if (overflow > 0) ends.forEach((e) => (e.y -= overflow));
+      for (const e of ends) p.svg.append(text(p.x1 + 8, e.y + 4, e.s.label, { class: e.rule ? "note" : "end-label", fill: e.s.color }));
+    } else if (labelled.length) {
+      box.append(key(labelled.map((s) => ({ label: escapeHtml(s.label), color: s.color, dash: s.dash }))));
     }
   });
-  const g = el("g", { class: "axis" });
-  for (const t of [0, 0.25, 0.5, 0.75, 1]) g.append(text(x(t), f.y0 + 16, pct(t), { "text-anchor": "middle" }));
-  f.svg.append(g);
+}
+
+/* Named rows with marks along x: {label, span: [a, b], points: [{x, color, hollow, label}]}.
+   A row's span is drawn as a bar (a confidence interval, or the range its points cover). */
+export function dotChart(box, o, rows) {
+  mount(box, (width) => {
+    const p = plot(box, width, { ...o, cats: rows.map((r) => r.label) });
+    for (const r of o.rules || []) {
+      p.svg.append(el("line", { class: "rule", x1: p.x(r.x), x2: p.x(r.x), y1: p.y1 - 6, y2: p.y0, stroke: r.color ?? "var(--ink-3)", "stroke-dasharray": r.dash }));
+    }
+    rows.forEach((row, i) => {
+      const y = p.row(i);
+      if (row.span) p.svg.append(el("line", { class: "span", x1: p.x(row.span[0]), x2: p.x(row.span[1]), y1: y, y2: y }));
+      for (const pt of row.points) {
+        p.svg.append(el("circle", { cx: p.x(pt.x), cy: y, r: pt.r ?? 5.5, fill: pt.hollow ? "var(--paper)" : pt.color, stroke: pt.color, "stroke-width": 2 }));
+        if (pt.label) p.svg.append(text(p.x(pt.x), y - 11, pt.label, { class: "note", "text-anchor": "middle" }));
+      }
+    });
+  });
+}
+
+// A tiny chart for tables: one line per trace, the share of futures reaching that trace's answer.
+export function sparkline(lines, width = 104, height = 26) {
+  const x = scale(0, 1, 1, width - 1), y = scale(0, 1, height - 2, 2);
+  const svg = el("svg", { viewBox: `0 0 ${width} ${height}`, width, height, class: "spark", "aria-hidden": "true" });
+  svg.append(el("line", { x1: 0, x2: width, y1: y(0.8), y2: y(0.8), class: "spark-rule" }));
+  for (const { fracs, values, color } of lines) {
+    svg.append(el("path", { d: path(fracs.map((f, i) => [x(f), y(values[i])])), fill: "none", stroke: color, "stroke-width": 1.4, "stroke-opacity": 0.85 }));
+  }
+  return svg;
+}
+
+let hatches = 0;
+
+/* The futures river of one trace: the share of resampled continuations reaching each answer, stacked over
+   the reasoning, with the clocks as labelled rules, forced answers as rings, the hidden-state forecast as a
+   dashed line, and under it the trace's phases and token entropy on the same token axis. */
+export function river(box, trace, o) {
+  const { color, order, cut, onCut, onHover } = o;
+  mount(box, (width) => {
+    const end = trace.span_end || 1;
+    const p = plot(box, width, {
+      x: [0, end], y: [0, 1], xFmt: tokens, xLabel: "Reasoning tokens", yLabel: "Futures", grid: false,
+      top: 46, under: 64, height: Math.round(Math.max(300, Math.min(400, width * 0.38))) + 64,
+      label: "Share of resampled futures reaching each answer across the reasoning",
+    });
+    const { x, y, svg } = p;
+    const cuts = trace.cuts;
+
+    // Shares count only futures that finished; hatching shows through where none did.
+    const hatch = `hatch-${++hatches}`;
+    svg.append(el("defs", {}, [el("pattern", { id: hatch, width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" },
+      [el("line", { x1: 0, y1: 0, x2: 0, y2: 6, class: "hatch" })])]));
+    svg.append(el("rect", { x: p.x0, y: p.y1, width: p.x1 - p.x0, height: p.y0 - p.y1, fill: `url(#${hatch})` }));
+
+    // Bands, bottom-up in answer order, straight between cuts.
+    const base = cuts.map(() => 0);
+    for (const c of order) {
+      const lower = base.slice();
+      const upper = cuts.map((k, i) => (base[i] += k.dist[c] || 0));
+      if (upper.every((u, i) => u - lower[i] < 1e-6)) continue;
+      const top = cuts.map((k, i) => [x(k.pos), y(upper[i])]);
+      const bottom = cuts.map((k, i) => [x(k.pos), y(lower[i])]).reverse();
+      svg.append(el("path", { class: "band", d: `${path(top)}${path(bottom).replace(/^M/, "L")}Z`, fill: color(c) }));
+    }
+    // Rug of cut positions along the top edge.
+    for (const k of cuts) svg.append(el("line", { class: "rug", x1: x(k.pos), x2: x(k.pos), y1: p.y1 - 4, y2: p.y1 }));
+
+    if (cuts[0].latent_p_final !== undefined) {
+      svg.append(el("path", { class: "line forecast", d: path(cuts.map((k) => [x(k.pos), y(k.latent_p_final)])) }));
+    }
+    for (const k of cuts) svg.append(el("circle", { class: "forced-ring", cx: x(k.pos), cy: y(k.forced_dist[trace.final] ?? 0), r: 3.4 }));
+    for (const fork of trace.forks.filter((f) => f.significant)) {
+      const mid = (x(cuts[fork.from].pos) + x(cuts[fork.from + 1].pos)) / 2;
+      svg.append(el("path", { class: "fork", d: `M${mid - 5},${p.y1 + 1} L${mid + 5},${p.y1 + 1} L${mid},${p.y1 + 9}Z` }));
+    }
+
+    // Clocks: rules from the axis to a label row above the plot; rows stagger so labels never collide.
+    const placed = [];
+    for (const [k, name, stroke] of CLOCKS) {
+      const clock = trace.clocks[k];
+      if (!clock) continue;
+      const cx = x(clock.pos), w = labelWidth(name) + 8;
+      const right = cx + w > p.x1 + 14;
+      const span = right ? [cx - w, cx] : [cx, cx + w];
+      let row = 0;
+      while (placed.some((q) => q.row === row && q.span[0] < span[1] && span[0] < q.span[1])) row++;
+      placed.push({ row, span });
+      const ly = p.y1 - 10 - row * 15;
+      svg.append(el("line", { class: "clock", x1: cx, x2: cx, y1: p.y0, y2: ly + 3, stroke }));
+      svg.append(text(right ? cx - 4 : cx + 4, ly, name, { class: "clock-label", fill: stroke, "text-anchor": right ? "end" : "start" }));
+    }
+
+    // Tracks under the plot: phases, then token entropy.
+    const track = (top, h, label) => {
+      svg.append(text(p.x0 - 9, top + h / 2 + 4, label, { class: "note", "text-anchor": "end" }));
+      return [top, h];
+    };
+    if (trace.phases) {
+      const [top, h] = track(p.y0 + 10, 12, "Phase");
+      const fill = Object.fromEntries(PHASES.map(([k, , c]) => [k, c]));
+      cuts.forEach((k, i) => {
+        const stop = i + 1 < cuts.length ? cuts[i + 1].pos : end;
+        if (stop > k.pos) svg.append(el("rect", { x: x(k.pos), y: top, width: Math.max(x(stop) - x(k.pos) - 1, 0.5), height: h, fill: fill[trace.phases[i]] }));
+      });
+    }
+    const ent = (trace.token_entropy || []).filter(([i]) => i <= end);
+    if (ent.length) {
+      const [top, h] = track(p.y0 + 28, 28, "Entropy");
+      const ey = scale(0, Math.max(1, ...ent.map(([, v]) => v)), top + h, top);
+      svg.append(el("path", { class: "entropy", d: ent.map(([i, v]) => `M${x(i).toFixed(1)},${top + h}V${ey(v).toFixed(1)}`).join("") }));
+    }
+
+    if (cut !== null && cut !== undefined && cuts[cut]) {
+      const ax = x(cuts[cut].pos);
+      svg.append(el("line", { class: "active", x1: ax, x2: ax, y1: p.axisY, y2: p.y1 }));
+      svg.append(el("path", { class: "active-head", d: `M${ax - 6},${p.axisY + 9} L${ax + 6},${p.axisY + 9} L${ax},${p.axisY + 1}Z` }));
+    }
+
+    // Hit areas: each cut owns the span to halfway towards its neighbours.
+    cuts.forEach((k, i) => {
+      const a = i ? (x(cuts[i - 1].pos) + x(k.pos)) / 2 : p.x0;
+      const b = i < cuts.length - 1 ? (x(k.pos) + x(cuts[i + 1].pos)) / 2 : p.x1;
+      const hit = el("rect", { class: "hit", x: a, y: p.y1, width: Math.max(b - a, 1), height: p.axisY - p.y1 });
+      hit.addEventListener("click", () => onCut?.(i));
+      hit.addEventListener("mousemove", (e) => onHover?.(e, i));
+      hit.addEventListener("mouseleave", () => onHover?.(null));
+      svg.append(hit);
+    });
+  });
 }

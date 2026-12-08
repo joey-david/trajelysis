@@ -1,153 +1,121 @@
-// Entry point: load the run bundle, route between the three views.
+// Trajelysis viewer: one page at a time. The hash names the page, so each has its own link:
+//   #/<run>/<page>                    a run's summary, a figure or table, or its problems
+//   #/<run>/problem/<item>/<k>/<view> one trace of one problem
+//   #/all/<page>                      a comparison across runs
+// The contents rail lists the pages; findings are framed the same way, with the finding as the heading.
 
-import { renderAtlas } from "./atlas.js";
-import { renderTrace } from "./trace.js";
-import { renderLatent } from "./latent.js";
-import { renderCompare } from "./compare.js";
+import { ALL_PAGES, RUN_PAGES } from "./figures.js";
+import { renderProblem, renderProblems } from "./problems.js";
+import { dollarMath, escapeHtml, json, loadIndex, pageKeys, runLabel, setKeys, typeset } from "./util.js";
 
-const cache = new Map();
-let index = null;
+const PROBLEMS = { id: "problems", group: "Data", rail: "Problems", render: renderProblems };
 let runs = [];
-let runId = null;
+let lastRun = null;  // the run the rail shows while a comparison is open
+let shown = "";      // the page on screen, to keep the scroll position when only the view within it changes
 
-async function json(url) {
-  if (!cache.has(url)) {
-    cache.set(url, fetch(url).then((r) => {
-      if (!r.ok) throw new Error(`${url}: ${r.status}`);
-      return r.json();
-    }));
+// "Figure 2", "Table 1": numbered in order of appearance; comparisons carry a C.
+function numbering(pages, prefix = "") {
+  const count = { figure: 0, table: 0 }, out = new Map();
+  for (const p of pages) if (p.kind) out.set(p, `${p.kind === "figure" ? "Figure" : "Table"} ${prefix}${++count[p.kind]}`);
+  return out;
+}
+
+const runPages = (ctx) => [...RUN_PAGES, PROBLEMS].filter((p) => !p.has || p.has(ctx));
+
+function drawContents(scope, page, pages, numbers, allPages, allNumbers) {
+  const link = (href, p, n, current) => `<a href="${href}"${current ? ' aria-current="page"' : ""}>${n
+    ? `<span class="n">${n.replace(/^Figure /, "Fig. ").replace(/^Table /, "Tab. ")}</span><span>${p.rail}</span>` : `<span class="whole">${p.rail}</span>`}</a>`;
+  const groups = [];
+  for (const p of pages) {
+    const name = p.group ?? "Findings";
+    if (groups.at(-1)?.[0] !== name) groups.push([name, []]);
+    groups.at(-1)[1].push(link(`#/${lastRun}/${p.id}`, p, numbers.get(p), scope !== "all" && (p.id === page || (p === PROBLEMS && page === "problem"))));
   }
-  return cache.get(url);
+  if (allPages.length) groups.push(["All runs", allPages.map((p) => link(`#/all/${p.id}`, p, allNumbers.get(p), scope === "all" && p.id === page))]);
+  document.getElementById("contents").innerHTML = groups.map(([name, links]) => `<h2>${name}</h2>${links.join("")}`).join("");
 }
 
-export const loadItem = (entry) => json(`data/${runId}/${entry.file}`);
-export const loadIndex = (id) => json(`data/${id}/index.json`);
-export const allRuns = () => runs;
-// "R1-Distill-1.5B, contested": the model's short name and the run's problem set.
-export const runLabel = (r) => (r.label ? `${r.label}, ${r.set}` : r.id);
-export const modelLabel = () => runs.find((r) => r.id === runId)?.label ?? index.run.model.split("/").at(-1);
-
-/* ---------- shared helpers ---------- */
-
-const NONE = "∅";
-
-export function classColor(labels) {
-  let k = 0;
-  const colors = labels.map((label, i) => {
-    if (label === NONE) return "var(--none)";
-    if (i === 0) return "var(--a0)";
-    return `var(--a${1 + (k++ % 5)})`;
-  });
-  return (c) => colors[c] ?? "var(--none)";
+async function framed(main, def, ctx, pages, numbers, scope) {
+  const i = pages.indexOf(def);
+  const caption = `<figcaption><b>${numbers.get(def)}.</b> ${def.caption(ctx)}</figcaption>`;
+  const nav = (p, rel, word) => (p ? `<a class="${rel}" rel="${rel}" href="#/${scope}/${p.id}"><small>${word}</small>${escapeHtml(p.rail)}</a>` : "<span></span>");
+  main.innerHTML = `
+    <article class="page">
+      <h1>${escapeHtml(def.title(ctx))}</h1>
+      <figure class="fig ${def.kind}">${def.kind === "table" ? caption : ""}<div class="fig-body"></div>${def.kind === "figure" ? caption : ""}</figure>
+      <nav class="pager" aria-label="Pages">${nav(pages[i - 1], "prev", "Previous")}${nav(pages[i + 1], "next", "Next")}</nav>
+    </article>`;
+  await def.draw(main.querySelector(".fig-body"), ctx);
 }
-
-// Gold first, then answers by how often futures reach them, "no answer" last.
-export function classOrder(labels, traces) {
-  const mass = labels.map(() => 0);
-  for (const t of traces) for (const cut of t.cuts) cut.dist.forEach((p, c) => (mass[c] += p));
-  return labels.map((_, c) => c).sort((a, b) => {
-    const rank = (c) => (c === 0 ? -1 : labels[c] === NONE ? 1 : 0);
-    return rank(a) - rank(b) || mass[b] - mass[a];
-  });
-}
-
-export function tex(label) {
-  if (label === NONE) return "no answer";
-  if (window.katex) {
-    try { return window.katex.renderToString(String(label), { throwOnError: false }); } catch { /* fall through */ }
-  }
-  return escapeHtml(label);
-}
-
-// Typeset $...$ and \(...\) maths inside an element, if KaTeX loaded; inline sets display maths in the line too.
-export function typeset(node, inline = false) {
-  window.renderMathInElement?.(node, {
-    delimiters: [{ left: "$$", right: "$$", display: !inline }, { left: "$", right: "$", display: false },
-      { left: "\\(", right: "\\)", display: false }, { left: "\\[", right: "\\]", display: !inline }],
-    throwOnError: false,
-  });
-}
-
-// Questions as plain text, for places maths cannot be typeset (menus): drop delimiters, keep the symbols' names.
-export const plainMath = (q) => String(q).replace(/\$|\\[[\]()]/g, "")
-  .replace(/\\d?frac\{([^{}]*)\}\{([^{}]*)\}/g, "$1/$2").replace(/\\(left|right)/g, "").replace(/\\([a-zA-Z]+)/g, "$1");
-
-export function chip(label, color) {
-  return `<span class="answer-chip"><i style="background:${color}"></i>${tex(label)}</span>`;
-}
-
-export function escapeHtml(s) {
-  return String(s).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
-}
-
-export const fmtPct = (v, digits = 0) => (v === null || v === undefined || !Number.isFinite(v) ? "–" : `${(v * 100).toFixed(digits)}%`);
-
-const tip = () => document.getElementById("tooltip");
-export function showTip(event, html) {
-  const t = tip();
-  if (!event) { t.hidden = true; return; }
-  t.innerHTML = html;
-  t.hidden = false;
-  const pad = 14;
-  const { innerWidth: w, innerHeight: h } = window;
-  const r = t.getBoundingClientRect();
-  t.style.left = `${Math.min(event.clientX + pad, w - r.width - 8)}px`;
-  t.style.top = `${Math.min(event.clientY + pad, h - r.height - 8)}px`;
-}
-
-/* ---------- routing ---------- */
 
 async function route() {
-  const app = document.getElementById("app");
-  const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  document.querySelectorAll(".views a").forEach((a) => {
-    const current = (a.dataset.view === "atlas" && !view) || a.dataset.view === view;
-    a.toggleAttribute("aria-current", false);
-    if (current) a.setAttribute("aria-current", "page");
-  });
+  const main = document.getElementById("page");
+  const [scope = runs[0].id, page, ...rest] = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  setKeys({});
+  document.body.classList.remove("contents-open");
   try {
-    if (view === "trace") await renderTrace(app, index, rest);
-    else if (view === "latent") await renderLatent(app, index, rest);
-    else if (view === "compare") await renderCompare(app, runs);
-    else await renderAtlas(app, index);
+    const run = runs.find((r) => r.id === (scope === "all" ? lastRun : scope)) ?? runs[0];
+    lastRun = run.id;
+    const ix = await loadIndex(run.id);
+    const ctx = { ix, run, runs };
+    const pages = runPages(ctx), numbers = numbering(pages);
+    const allCtx = runs.length > 1 ? { runs, indexes: await Promise.all(runs.map((r) => loadIndex(r.id))) } : null;
+    const allPages = allCtx ? ALL_PAGES.filter((p) => !p.has || p.has(allCtx)) : [], allNumbers = numbering(allPages, "C");
+    drawContents(scope, page ?? "summary", pages, numbers, allPages, allNumbers);
+    document.getElementById("run").value = run.id;
+
+    if (scope === "all") {
+      const def = allPages.find((p) => p.id === page) ?? allPages[0];
+      await framed(main, def, allCtx, allPages, allNumbers, "all");
+      document.title = `${def.rail}: Trajelysis`;
+    } else if (page === "problem") {
+      await renderProblem(main, ctx, rest);
+      document.title = `Problem ${rest[0]}: ${runLabel(run)}`;
+    } else {
+      const def = pages.find((p) => p.id === page) ?? pages[0];
+      if (def.render) def.render(main, { ...ctx, pages, numbers });
+      else await framed(main, def, ctx, pages, numbers, run.id);
+      document.title = `${def.rail}: ${runLabel(run)}`;
+    }
+    if (scope !== "all" && page !== "problem") typeset(main.querySelector("figcaption") ?? main, { inline: true, dollars: dollarMath(ix) });
   } catch (err) {
     console.error(err);
-    app.innerHTML = `<p class="empty">This view could not be drawn: ${escapeHtml(err.message)}</p>`;
+    main.innerHTML = `<article class="page"><h1>This page could not be drawn</h1><p class="lede">${escapeHtml(err.message)}</p></article>`;
   }
+  // Scroll to the top on a new page, but not when only the trace or view within a problem changes.
+  const where = location.hash.split("/").slice(0, 4).join("/");
+  if (where !== shown) window.scrollTo(0, 0);
+  shown = where;
+}
+
+function keys(e) {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest("input, select, textarea, [contenteditable]")) return;
+  const own = pageKeys()[e.key];
+  if (own) { e.preventDefault(); own(); return; }
+  const rel = { ArrowLeft: "prev", ArrowRight: "next" }[e.key];
+  const link = rel && document.querySelector(`.pager a[rel="${rel}"]`);
+  if (link) { e.preventDefault(); location.hash = link.getAttribute("href"); }
 }
 
 async function start() {
   try {
     runs = await json("data/runs.json");
-    const wanted = new URLSearchParams(location.search).get("run");
-    runId = (runs.find((r) => r.id === wanted) || runs[0]).id;
-    index = await loadIndex(runId);
   } catch {
-    document.getElementById("app").innerHTML =
-      `<p class="empty">No run data found. Start the viewer with <code>trajelysis web runs/NAME</code> after <code>trajelysis analyze</code>.</p>`;
+    document.getElementById("page").innerHTML = `<article class="page"><h1>No runs to show</h1>
+      <p class="lede">Start the viewer with <code>trajelysis web runs/NAME</code> after <code>trajelysis analyze runs/NAME</code>.</p></article>`;
     return;
   }
-  const r = index.run;
-  const runId_ = document.getElementById("run-id");
-  if (runs.length > 1) {
-    runId_.innerHTML = `<label>Run <select id="run-select">${runs.map((x) =>
-      `<option value="${escapeHtml(x.id)}"${x.id === runId ? " selected" : ""}>${escapeHtml(runLabel(x))}, ${x.traces} traces</option>`).join("")}</select></label>`;
-    runId_.querySelector("select").addEventListener("change", async (e) => {
-      // Switch runs in place: some hosts (sandboxed frames) do not allow reloading with a new query.
-      runId = e.target.value;
-      index = await loadIndex(runId);
-      try { history.replaceState(null, "", `?run=${encodeURIComponent(runId)}${location.hash.split("/").slice(0, 2).join("/")}`); } catch {}
-      document.title = `Trajelysis: ${index.run.name}`;
-      route();
-    });
-    document.querySelector('.views a[data-view="compare"]').hidden = false;
-  } else {
-    runId_.innerHTML = `<strong>${escapeHtml(r.model)}</strong><br>${escapeHtml(r.dataset || r.name)}, ${index.summary.n_traces} traces, ${r.samples} futures per cut`;
-  }
-  document.title = `Trajelysis: ${r.name}`;
+  const picker = document.getElementById("run");
+  picker.innerHTML = runs.map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(runLabel(r))}</option>`).join("");
+  picker.addEventListener("change", () => {
+    // Stay on the same kind of page in the other run; a problem page goes back to the list.
+    const [scope, page] = location.hash.replace(/^#\/?/, "").split("/");
+    lastRun = picker.value;
+    location.hash = `#/${picker.value}/${scope === "all" || !page ? "summary" : page === "problem" ? "problems" : page}`;
+  });
+  document.getElementById("contents-toggle").addEventListener("click", () => document.body.classList.toggle("contents-open"));
   window.addEventListener("hashchange", route);
-  let resize;
-  window.addEventListener("resize", () => { clearTimeout(resize); resize = setTimeout(route, 200); });
+  window.addEventListener("keydown", keys);
   route();
 }
 
