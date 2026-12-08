@@ -10,13 +10,45 @@
   <canvas id="gl"></canvas>
   <canvas id="ink"></canvas>
   <header>
-    <div id="model"></div>
+    <button id="model" title="Open another model"></button>
     <nav id="crumbs"></nav>
-    <div id="mode"><button data-mode="2" class="on">2D</button><button data-mode="3">3D</button></div>
+    <div id="mode"><button data-mode="2" class="on">2D</button><button data-mode="3">3D</button><button data-mode="n">Neurons</button></div>
     <input id="search" type="search" placeholder="Go to: 12 mlp, 3 head 5" autocomplete="off" spellcheck="false">
   </header>
   <div id="legend"><span>−</span><i class="ramp"></i><span>+</span><i class="mixed"></i><span>mixed</span></div>
   <div id="card" hidden></div>
+  <div id="picker" hidden>
+    <input type="search" placeholder="Search Hugging Face, or a local folder" autocomplete="off" spellcheck="false">
+    <ul></ul>
+  </div>
+  <section id="neurons" hidden>
+    <div id="neuron-layers"></div>
+    <canvas id="neuron-map"></canvas>
+    <p class="hint">Run a prompt to see which neurons fire.</p>
+    <div id="neuron-tip" hidden></div>
+  </section>
+  <aside id="side">
+    <div class="tabs"><button data-tab="edit" class="on">Edit</button><button data-tab="chat">Chat</button><span id="live"></span></div>
+    <div class="pane" id="edit">
+      <div id="selection"><p class="hint">Click the map to select a weight, a neuron or head, a matrix or a layer.</p></div>
+      <p id="edit-error" class="error"></p>
+      <div class="prompt">
+        <textarea id="prompt" rows="2" spellcheck="false">The capital of France is</textarea>
+        <button id="run">Run</button>
+      </div>
+      <div id="output"></div>
+      <div class="edits-head"><span>Edits</span><button id="undo" disabled>Undo</button><button id="export" disabled>Export</button></div>
+      <ol id="edits"><li class="hint">No edits yet.</li></ol>
+      <p id="exported" class="hint"></p>
+    </div>
+    <div class="pane" id="chat" hidden>
+      <div id="chat-log"></div>
+      <form>
+        <textarea rows="2" placeholder="Ask Claude to inspect or edit the model" spellcheck="false"></textarea>
+        <div><button type="button" id="chat-reset">Clear</button><button type="submit">Send</button></div>
+      </form>
+    </div>
+  </aside>
   <div id="progress"></div>
   <script type="module" src="/src/main.ts"></script>
 </body>

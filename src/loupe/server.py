@@ -101,7 +101,10 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
         try:
             events = chat.send(ctx, text)
         except Exception as err:  # missing credentials, network, API errors: show them in the chat
-            events = [{"type": "error", "text": f"{type(err).__name__}: {err}"}]
+            text = f"{type(err).__name__}: {err}"
+            if "authentication" in str(err):
+                text = "No Claude credentials: set ANTHROPIC_API_KEY or run `ant auth login`, then restart loupe."
+            events = [{"type": "error", "text": text}]
         return {"events": events, "state": ctx.session.state()}
 
     @app.post("/api/chat/reset")

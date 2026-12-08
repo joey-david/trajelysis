@@ -1,12 +1,18 @@
 // Loupe: a map of a language model's weights. In 2D, wheel or pinch zooms at the cursor and drag pans; in 3D,
 // drag turns, right-drag pans and wheel zooms. Double-click flies into the module under the cursor, Escape flies
-// out, 0 shows the whole model, 2 and 3 switch views, / searches.
+// out, 0 shows the whole model, 2 and 3 switch views, / searches. A click selects what is under the cursor for
+// editing in the side panel.
 
 import "./app.css";
+import { getState, onState } from "./api";
 import { buildLayout } from "./layout";
 import { Overlay, cellRect } from "./overlay";
+import { NeuronView } from "./neurons";
+import { Picker } from "./picker";
 import { MapScene } from "./scene";
+import { Side } from "./side";
 import { Space } from "./space";
+import { Targets } from "./targets";
 import { Tiles } from "./tiles";
 import type { Structure } from "./types";
 import { Ui } from "./ui";
@@ -21,9 +27,26 @@ async function start(): Promise<void> {
   const tiles = new Tiles(), space = new Space(layout, gl), view = space.view;
   const scene = new MapScene(gl, layout, tiles), overlay = new Overlay(ink, layout, tiles);
   const ui = new Ui(structure, layout, tiles);
+  const targets = new Targets(layout), side = new Side(), neurons = new NeuronView();
+  new Picker();
   let dirty = true;
   let pointer: { x: number; y: number } | null = null;
   tiles.onLoad = () => { dirty = true; };
+  // Every tool call returns the edits in force: redraw edited tensors and mark edited neurons, heads and layers.
+  onState((s) => {
+    tiles.setVersions(s.versions);
+    overlay.marks = targets.marks(s.edits);
+    dirty = true;
+  });
+  side.onEdited = () => { if (neurons.open) neurons.load(); };
+  neurons.onPick = (layer, index) => {
+    const t = targets.neuron(layer, index);
+    if (!t) return;
+    side.select([t]);
+    side.inspect(layer, index);
+    overlay.selected = t;
+    dirty = true;
+  };
   space.controls.addEventListener("change", () => { dirty = true; });
   ui.onFly((r, g, select) => {
     if (g < 0 && r === layout.bounds) space.home();
@@ -44,12 +67,13 @@ async function start(): Promise<void> {
   view.minScale = view.s * 0.25;
 
   const modes = document.querySelectorAll<HTMLButtonElement>("#mode button");
-  const setMode = (m: "2" | "3") => {
-    if (m === "3") space.to3D(); else space.to2D();
+  const setMode = (m: "2" | "3" | "n") => {
+    neurons.show(m === "n");
+    if (m === "3") space.to3D(); else if (m === "2") space.to2D();
     modes.forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
     dirty = true;
   };
-  modes.forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode as "2" | "3")));
+  modes.forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode as "2" | "3" | "n")));
 
   /* ---------- input in 2D (3D's is OrbitControls') ---------- */
 
@@ -80,8 +104,13 @@ async function start(): Promise<void> {
     }
     dirty = true;
   });
-  gl.addEventListener("pointerup", () => {
-    if (moved < 3) overlay.selected = null; // a click, not a drag
+  gl.addEventListener("pointerup", (e) => {
+    if (moved < 3) { // a click, not a drag: select what is under the cursor
+      const hit = space.pick(e.clientX, e.clientY);
+      const ts = hit ? targets.at(hit) : [];
+      side.select(ts, ts[0]?.kind === "weight" ? tiles.value(ts[0].tensor, ts[0].row, ts[0].col) : undefined);
+      overlay.selected = ts[0] ?? null;
+    }
     drag = null;
     gl.classList.remove("dragging");
     dirty = true;
@@ -107,6 +136,7 @@ async function start(): Promise<void> {
       if (e.key === "Escape") search.blur();
       return;
     }
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
     if (e.key === "/") { e.preventDefault(); search.focus(); search.select(); }
     else if (e.key === "0") space.home();
     else if (e.key === "2" || e.key === "3") setMode(e.key);
@@ -139,6 +169,7 @@ async function start(): Promise<void> {
   };
   requestAnimationFrame(loop);
   ui.progress();
+  getState();
 }
 
 start();

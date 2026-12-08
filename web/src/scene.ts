@@ -9,7 +9,7 @@
 import * as THREE from "three";
 import { type Layout, type Piece, type Placed, regionRect } from "./layout";
 import type { Space } from "./space";
-import { type Tile, type Tiles, type Want, tileKey } from "./tiles";
+import type { Tile, Tiles, Want } from "./tiles";
 import { TILE, topLevel } from "./types";
 
 const vertexShader = /* glsl */ `
@@ -131,21 +131,20 @@ export class MapScene {
     this.box.min.set(x + o[0], -(y + h + o[1]), o[2]);
     this.box.max.set(x + w + o[0], -(y + o[1]), o[2]);
     if (!this.frustum.intersectsBox(this.box)) return;
-    const key = tileKey(p.tensor, level, ty, tx);
-    const tile = this.tiles.get(key);
-    const src = tile ? { key, tile, level, ty, tx } : fallback;
+    const found = this.tiles.find(p.tensor, level, ty, tx);
+    const src = found ? { key: found.key, tile: found.tile, level, ty, tx } : fallback;
     const dist = Math.max(this.box.distanceToPoint(cam.position), 1e-9);
     const finer = level > 0 && (2 ** level * this.focal) / dist > 1.5; // a texel is 2^level weights wide
-    // Ask for tiles that will be drawn, and for coarse ones while nothing at all covers this region.
-    if (!tile && (!finer || !src)) this.want.push({ tensor: p.tensor, level, y: ty, x: tx, priority: -level * 1e12 + dist });
+    // Ask for tiles that will be drawn, for coarse ones while nothing covers this region, and for edited ones.
+    if (!found?.fresh && (!finer || !src || found)) this.want.push({ tensor: p.tensor, level, y: ty, x: tx, priority: -level * 1e12 + dist });
     if (finer) {
       for (const [dy, dx] of CHILDREN) this.visit(cam, o, p, piece, index, level - 1, 2 * ty + dy, 2 * tx + dx, src);
     } else if (src) {
       const px = (2 ** src.level * this.focal) / dist; // screen pixels per texel of the tile drawn
       const fade = 1 - Math.min(1, Math.max(0, Math.log2(px / 0.75)));
-      const parentKey = tileKey(p.tensor, src.level + 1, src.ty >> 1, src.tx >> 1);
       const hasParent = src.level < topLevel(p.rows, p.cols);
-      const parent = hasParent ? this.tiles.get(parentKey) : undefined;
+      const up = hasParent ? this.tiles.find(p.tensor, src.level + 1, src.ty >> 1, src.tx >> 1) : null;
+      const parent = up?.tile, parentKey = up?.key ?? "";
       if (hasParent && !parent && fade > 0) this.want.push({ tensor: p.tensor, level: src.level + 1, y: src.ty >> 1, x: src.tx >> 1, priority: -(src.level + 1) * 1e12 + dist });
       this.quad(p, index, rect, [r0, r1, c0, c1], src, o, parent ? { key: parentKey, tile: parent, level: src.level + 1, ty: src.ty >> 1, tx: src.tx >> 1 } : null, fade);
     }

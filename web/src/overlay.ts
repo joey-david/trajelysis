@@ -28,7 +28,8 @@ export function formatValue(v: number): string {
 export class Overlay {
   private ctx: CanvasRenderingContext2D;
   private dpr = 1;
-  selected: { rect: Rect; g: number } | null = null; // what a search found
+  selected: { rect: Rect; g: number } | null = null; // what a search or click found
+  marks: { rect: Rect; g: number }[] = []; // skipped layers, edited neurons and heads
 
   constructor(private canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.ctx = canvas.getContext("2d")!;
@@ -46,6 +47,14 @@ export class Overlay {
     c.clearRect(0, 0, space.width, space.height);
     c.textBaseline = "top";
     this.frames(space);
+    c.setLineDash([4, 3]);
+    c.strokeStyle = "rgba(255,143,61,0.95)";
+    c.lineWidth = 1.5;
+    for (const m of this.marks) {
+      const q = corners(space, m.rect, m.g);
+      if (q) { polygon(c, q); c.stroke(); }
+    }
+    c.setLineDash([]);
     if (this.selected) {
       const q = corners(space, this.selected.rect, this.selected.g);
       if (q) {
