@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Loupe</title>
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <canvas id="gl"></canvas>
+  <canvas id="ink"></canvas>
+  <header>
+    <div id="model"></div>
+    <nav id="crumbs"></nav>
+    <input id="search" type="search" placeholder="Go to: 12 mlp, 3 head 5" autocomplete="off" spellcheck="false">
+  </header>
+  <div id="legend"><span>−</span><i class="ramp"></i><span>+</span><i class="mixed"></i><span>mixed</span></div>
+  <div id="card" hidden></div>
+  <div id="progress"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -1,18 +1,14 @@
 .venv/
-runs/
-logs/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .DS_Store
 .pytest_cache/
+web/node_modules/
+src/loupe/static/
+# Left over from Trajelysis (kept on the trajelysis branch)
+runs/
+logs/
 config.yaml
 *.mp4
-paper/*.aux
-paper/*.log
-paper/*.bbl
-paper/*.blg
-paper/*.fls
-paper/*.fdb_latexmk
-paper/*.out
-paper/main.pdf
+paper/
