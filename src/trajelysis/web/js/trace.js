@@ -65,10 +65,10 @@ function itemList(index, activeId) {
       button.innerHTML = `<span class="q">${escapeHtml(entry.question)}</span>
         <span class="meta">${entry.meta.level ? `Level ${entry.meta.level}, ` : ""}${acc}/${entry.traces.length} correct</span>`;
       const spark = document.createElement("span");
+      spark.className = "spark";
       for (const t of entry.traces) {
         spark.append(sparkline(t.frac, t.p_final, t.correct ? "var(--a0)" : "var(--a1)"));
       }
-      spark.style.display = "grid";
       button.append(spark);
       button.addEventListener("click", () => {
         state.cut = null;
@@ -78,6 +78,7 @@ function itemList(index, activeId) {
       list.append(li);
     }
     if (!entries.length) list.innerHTML = `<li class="empty">No items match.</li>`;
+    typeset(list, true);
   };
   search.addEventListener("input", () => { state.query = search.value.toLowerCase(); draw(); });
   filter.addEventListener("change", () => { state.filter = filter.value; draw(); });

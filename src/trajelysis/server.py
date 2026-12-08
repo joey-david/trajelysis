@@ -14,6 +14,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from trajelysis.config import load_config
 from trajelysis.io import read_json, write_json
 
 WEB = Path(__file__).parent / "web"
@@ -35,7 +36,10 @@ def run_listing(runs: list[Path]) -> list[dict]:
         index = read_json(run / "analysis" / "web" / "index.json")
         if index is None:
             raise SystemExit(f"{run} has no web bundle. Run `trajelysis analyze {run}` first.")
+        model = load_config(run)["model"]
+        # Short names for menus and legends: the model's label and the last part of the run's name, as in the figures.
         listing.append({"id": run.name, "model": index["run"]["model"], "dataset": index["run"]["dataset"],
+                        "label": model.get("label") or model["name"].split("/")[-1], "set": run.name.rsplit("-", 1)[-1],
                         "traces": index["summary"]["n_traces"]})
     return listing
 

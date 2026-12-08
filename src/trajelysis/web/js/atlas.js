@@ -1,7 +1,7 @@
 // Findings view: the run's results, written as statements with their evidence.
 
 import { PHASES, curves, layerProfile, lines, phaseBars, river } from "./charts.js";
-import { classColor, classOrder, escapeHtml, fmtPct, loadItem, tex } from "./main.js";
+import { classColor, classOrder, escapeHtml, fmtPct, loadItem, modelLabel, tex, typeset } from "./main.js";
 import { CLOCKS } from "./trace.js";
 
 const SIGNAL_NAMES = {
@@ -14,7 +14,6 @@ const SIGNAL_NAMES = {
   length: "Segment length (control)",
 };
 
-const shortModel = (name) => name.split("/").at(-1);
 
 function section(title, body, note) {
   const s = document.createElement("section");
@@ -40,15 +39,15 @@ export async function renderAtlas(app, index) {
   hero.className = "hero";
   hero.innerHTML = `
     <div>
-      <h1>When does ${escapeHtml(shortModel(run.model))} decide?</h1>
+      <h1>When does ${escapeHtml(modelLabel())} decide?</h1>
       <p class="lede">At ${run.max_cuts} points in each of ${s.n_traces} reasoning traces (${s.n_items} problems),
         the model was resampled ${run.samples} times from that exact prefix. A trace has <em>settled</em> once
         ${fmtPct(s.commit_threshold)} of those futures reach its final answer and stay there.</p>
       <div class="figures">
-        ${stat(fmtPct(med(s.post_commit_share)), "of a median trace's reasoning is written after its answer has settled")}
-        ${stat(fmtPct(s.decided_before_reasoning), "of traces had settled before writing a single reasoning token")}
-        ${stat(fmtPct(med(s.lags.text_minus_behavior)), "of the reasoning, at the median, separates settling from declaring the answer")}
-        ${stat(fmtPct(s.phases.all.computing), "of reasoning tokens come after the outcome has settled but before a forced answer gives it")}
+        ${stat(fmtPct(s.decided_before_reasoning), "of traces are settled before the first reasoning token")}
+        ${stat(fmtPct(med(s.post_commit_share)), "of the median trace's reasoning comes after its outcome is settled")}
+        ${stat(fmtPct(med(s.lags.text_minus_behavior)), "of the reasoning, at the median, lies between settling and writing the answer")}
+        ${stat(fmtPct(s.phases.all.computing), "of reasoning tokens are settled, yet a forced answer still misses")}
       </div>
     </div>
     <div>
@@ -69,7 +68,7 @@ export async function renderAtlas(app, index) {
 
   // ---- where the reasoning tokens go
   if (s.phases) {
-    const sec = section("Where the reasoning tokens go",
+    const sec = section(`${fmtPct(s.phases.all.computing)} of the reasoning is settled before a forced answer gives it`,
       `Each stretch of reasoning is classed by two tests at the cut where it starts: have the resampled futures settled on the
        final answer, and does a forced answer already give it?`,
       PHASES.map(([, label, , help]) => `<b>${label}</b>: ${help}.`).join(" ") +
@@ -100,10 +99,11 @@ export async function renderAtlas(app, index) {
     const trace = data.traces.find((t) => t.k === featured.t.k) || data.traces[0];
     const color = classColor(data.classes);
     const order = classOrder(data.classes, data.traces);
-    const sec = section("A trace that forks",
-      `The largest change of mind in this run. Each band is the share of ${run.samples} continuations, resampled from that point, that reach an answer.`,
+    const sec = section("The run's largest change of mind",
+      `Each band is the share of ${run.samples} continuations, resampled from that point, that reach an answer.`,
       `${escapeHtml(featured.it.question.slice(0, 220))}${featured.it.question.length > 220 ? "…" : ""}`);
     app.append(sec);
+    typeset(sec.querySelector(".note"), true);
     const chart = sec.querySelector(".chart");
     river(chart, trace, { classColor: color, classOrder: order, clockLabels: CLOCKS.map(([k, l]) => [k, l]), height: 260,
       onCut: () => (location.hash = `#/trace/${encodeURIComponent(featured.it.id)}/${trace.k}`) });
@@ -119,7 +119,9 @@ export async function renderAtlas(app, index) {
   const clockSeries = [["behavior", "Settled", "var(--ink)"], ["text", "Written", "var(--clock-written)"],
     ["forced", "Forced", "var(--clock-forced)"], ["latent", "Predicted", "var(--clock-predicted)"]]
     .filter(([key]) => traces.some((t) => t.clocks[key] !== undefined));
-  const clocks = section("Four clocks per trace",
+  const settledAt = s.clocks.behavior?.frac?.median, writtenAt = s.clocks.text?.frac?.median;
+  const clocks = section(Number.isFinite(settledAt) && Number.isFinite(writtenAt)
+    ? `Futures settle at ${fmtPct(settledAt)} of the reasoning; the text says so at ${fmtPct(writtenAt)}` : "Four clocks per trace",
     `For each clock, the share of traces where it has fired by a given point in the reasoning. The gap between the
      black and amber lines is reasoning done after the outcome was settled and before the text says so.`,
     `Settled: resampled futures reach the final answer from here on. Written: the text declares the answer. Forced: the
@@ -137,7 +139,12 @@ export async function renderAtlas(app, index) {
     const L = probes.layers.length;
     const pf = probes.baselines.p_final;
     const f3 = (v) => (Number.isFinite(v) ? v.toFixed(2) : "–");
-    const sec = section("Reading commitment from hidden states",
+    // Head the section with what the stacked test found: what hidden states add to position and entropy.
+    const add = pf.both_minus_text?.within;
+    const title = !add ? "Reading commitment from hidden states"
+      : add.low > 0 ? `Hidden states add ${add.gain.toFixed(2)} AUROC to position and entropy`
+      : "Hidden states add nothing reliable to position and entropy";
+    const sec = section(title,
       `A ridge probe on each layer's residual stream forecasts what resampling measures, on problems it never saw in training.
        AUROC within problems asks whether it tells settled cuts from unsettled ones of the same problem, so knowing
        which problems are hard earns nothing. Every input is one a monitor has at the cut: none knows how the trace ends.`,
@@ -185,7 +192,7 @@ export async function renderAtlas(app, index) {
     const eff = probes.label_efficiency;
     const eSec = section("Resampled labels versus realised outcomes",
       `The usual probe learns from whether each trace ended up correct. Labelling each prefix with its resampled value
-       is a far less noisy target. Both probes are scored against the resampled value on held-out problems.`);
+       is a less noisy target. Both probes are scored against the resampled value on held-out problems.`);
     app.append(eSec);
     eSec.querySelector(".chart").innerHTML = `
       <table class="data">

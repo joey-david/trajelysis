@@ -23,6 +23,9 @@ async function json(url) {
 export const loadItem = (entry) => json(`data/${runId}/${entry.file}`);
 export const loadIndex = (id) => json(`data/${id}/index.json`);
 export const allRuns = () => runs;
+// "R1-Distill-1.5B, contested": the model's short name and the run's problem set.
+export const runLabel = (r) => (r.label ? `${r.label}, ${r.set}` : r.id);
+export const modelLabel = () => runs.find((r) => r.id === runId)?.label ?? index.run.model.split("/").at(-1);
 
 /* ---------- shared helpers ---------- */
 
@@ -56,14 +59,18 @@ export function tex(label) {
   return escapeHtml(label);
 }
 
-// Typeset $...$ and \(...\) maths inside an element, if KaTeX loaded.
-export function typeset(node) {
+// Typeset $...$ and \(...\) maths inside an element, if KaTeX loaded; inline sets display maths in the line too.
+export function typeset(node, inline = false) {
   window.renderMathInElement?.(node, {
-    delimiters: [{ left: "$$", right: "$$", display: true }, { left: "$", right: "$", display: false },
-      { left: "\\(", right: "\\)", display: false }, { left: "\\[", right: "\\]", display: true }],
+    delimiters: [{ left: "$$", right: "$$", display: !inline }, { left: "$", right: "$", display: false },
+      { left: "\\(", right: "\\)", display: false }, { left: "\\[", right: "\\]", display: !inline }],
     throwOnError: false,
   });
 }
+
+// Questions as plain text, for places maths cannot be typeset (menus): drop delimiters, keep the symbols' names.
+export const plainMath = (q) => String(q).replace(/\$|\\[[\]()]/g, "")
+  .replace(/\\d?frac\{([^{}]*)\}\{([^{}]*)\}/g, "$1/$2").replace(/\\(left|right)/g, "").replace(/\\([a-zA-Z]+)/g, "$1");
 
 export function chip(label, color) {
   return `<span class="answer-chip"><i style="background:${color}"></i>${tex(label)}</span>`;
@@ -124,7 +131,7 @@ async function start() {
   const runId_ = document.getElementById("run-id");
   if (runs.length > 1) {
     runId_.innerHTML = `<label>Run <select id="run-select">${runs.map((x) =>
-      `<option value="${escapeHtml(x.id)}"${x.id === runId ? " selected" : ""}>${escapeHtml(x.model.split("/").at(-1))}: ${escapeHtml(x.id)}</option>`).join("")}</select></label>`;
+      `<option value="${escapeHtml(x.id)}"${x.id === runId ? " selected" : ""}>${escapeHtml(runLabel(x))}, ${x.traces} traces</option>`).join("")}</select></label>`;
     runId_.querySelector("select").addEventListener("change", async (e) => {
       // Switch runs in place: some hosts (sandboxed frames) do not allow reloading with a new query.
       runId = e.target.value;

@@ -1,10 +1,9 @@
 // Compare runs: the same measurements, one colour per model.
 
 import { lines } from "./charts.js";
-import { loadIndex, escapeHtml, fmtPct } from "./main.js";
+import { loadIndex, escapeHtml, fmtPct, runLabel } from "./main.js";
 
 const COLORS = ["var(--a0)", "var(--a1)", "var(--a2)", "var(--a4)", "var(--a3)", "var(--a5)"];
-const short = (m) => m.split("/").at(-1);
 
 function cdf(values, grid, n) {
   return grid.map((g) => values.filter((v) => v !== null && v <= g).length / Math.max(n, 1));
@@ -12,14 +11,12 @@ function cdf(values, grid, n) {
 
 export async function renderCompare(app, runs) {
   const indexes = await Promise.all(runs.map((r) => loadIndex(r.id)));
-  // Several runs of one model: add the last part of each run's id, as the paper figures do.
-  const models = indexes.map((ix) => short(ix.run.model));
-  const labels = models.map((m, i) => (models.filter((x) => x === m).length > 1 ? `${m}, ${runs[i].id.split("-").pop()}` : m));
+  const labels = runs.map(runLabel);
   const legend = `<div class="legend">${labels.map((label, i) => `<span><i class="swatch line" style="background:${COLORS[i % COLORS.length]}"></i>${escapeHtml(label)}</span>`).join("")}</div>`;
   const f2 = (v) => (Number.isFinite(v) ? v.toFixed(2) : "–");
   const rows = indexes.map((ix, i) => {
     const s = ix.summary, b = ix.probes?.baselines?.p_final;
-    return `<tr><td>${escapeHtml(short(ix.run.model))}<br><span class="note">${escapeHtml(runs[i].id)}</span></td><td>${s.n_traces}</td><td>${fmtPct(s.accuracy)}</td>
+    return `<tr><td class="run-name"><i class="swatch" style="background:${COLORS[i % COLORS.length]}"></i>${escapeHtml(labels[i])}</td><td>${s.n_traces}</td><td>${fmtPct(s.accuracy)}</td>
       <td>${fmtPct(s.decided_before_reasoning)}</td><td>${fmtPct(s.clocks.forced.frac?.median)}</td><td>${fmtPct(s.clocks.text.frac?.median)}</td>
       <td>${fmtPct(s.phases.all.computing)}</td><td>${fmtPct(s.phases.all.performative)}</td>
       <td>${s.forks.per_trace}</td><td>${b ? `${f2(b.latent.auc_within ?? b.latent.auc)} / ${f2(b.text.auc_within ?? b.text.auc)}` : "–"}</td></tr>`;
@@ -29,12 +26,12 @@ export async function renderCompare(app, runs) {
       <p class="lede">The same measurements for each model, on the problems each run sampled.</p></div></div>
     <div class="scroll"><table class="data">
       <thead><tr><th>Run</th><th>Traces</th><th>Correct</th><th>Settled before reasoning</th><th>Forced gives it (median)</th>
-        <th>Written (median)</th><th>Computing</th><th>Performative</th><th>Forks per trace</th><th>Probe / text AUROC</th></tr></thead>
+        <th>Written (median)</th><th>Computing</th><th>Performative</th><th>Forks per trace</th><th>Hidden / text AUROC</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
     <p class="note">Forced and written: median share of the reasoning before each clock fires. Computing and performative: shares of reasoning
       tokens. AUROC: telling settled cuts from unsettled ones of the same problem, out of fold; text is position and token entropy.</p>
-    <section class="section"><header><h2>Commitment over the trace</h2><p>Share of futures reaching each trace's final answer.</p></header><div class="chart" id="cmp-curve"></div></section>
+    <section class="section"><header><h2>Commitment through the reasoning</h2><p>Share of futures reaching each trace's final answer, through the reasoning.</p></header><div class="chart" id="cmp-curve"></div></section>
     <section class="section"><header><h2>When the clocks fire</h2><p>Share of traces where the futures have settled (solid), a forced answer gives the
       final answer (dotted), and the text has declared it (dashed).</p></header><div class="chart" id="cmp-cdf"></div></section>
     <section class="section"><header><h2>Probes by depth</h2><p>AUROC within problems of a ridge probe telling settled cuts from unsettled ones, against relative depth.</p></header><div class="chart" id="cmp-depth"></div></section>`;

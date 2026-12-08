@@ -1,6 +1,6 @@
 // Latent paths view: each trace's hidden states over time, in a 3-D PCA shared by the item's traces.
 
-import { escapeHtml, fmtPct, loadItem, tex, typeset } from "./main.js";
+import { escapeHtml, fmtPct, loadItem, plainMath, tex, typeset } from "./main.js";
 
 const SYMBOLS = [["diamond", "◆"], ["circle", "●"], ["square", "■"], ["cross", "✚"], ["x", "✖"]];
 
@@ -9,12 +9,12 @@ export async function renderLatent(app, index, [itemId]) {
   app.innerHTML = `
     <div class="question-head">
       <div>
-        <h2>Latent paths</h2>
-        <p class="lede">Hidden states of every trace of one problem, projected on three shared principal axes.
-          Colour shows the share of resampled futures that reach that trace's final answer, so you can watch
-          paths settle into their answers.</p>
+        <h1>Latent paths</h1>
+        <p class="lede">Every trace of one problem as a path through its hidden states, on three principal axes shared
+          by those traces. Colour is the share of resampled futures that reach the trace's final answer, so you can
+          watch each path settle.</p>
       </div>
-      <label class="note">Problem<br><select id="latent-item" style="max-width:420px;padding:.45rem;border-radius:8px;border:1px solid var(--rule-2);background:var(--panel)"></select></label>
+      <label class="picker" for="latent-item">Problem<select id="latent-item"></select></label>
     </div>
     <div class="latent-stage" id="latent-plot"></div>
     <div class="legend" id="latent-legend"></div>
@@ -23,7 +23,7 @@ export async function renderLatent(app, index, [itemId]) {
   for (const e of index.items) {
     const o = document.createElement("option");
     o.value = e.id;
-    o.textContent = e.question.slice(0, 90);
+    o.textContent = plainMath(e.question).slice(0, 90);
     if (e === entry) o.selected = true;
     select.append(o);
   }
