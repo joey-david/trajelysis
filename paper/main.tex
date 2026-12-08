@@ -1,0 +1,132 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,amsmath,amssymb,booktabs,graphicx,xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\input{figures/numbers.tex}
+
+\title{Settled Is Not Known: Measuring When Reasoning Models Decide\\with Resampling, Forced Answers and Hidden States}
+\author{Joey David}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Reasoning models often appear to know their answer long before they finish writing, and a growing body of work
+reads this off by forcing early answers, by the logit lens, or by probes trained on the answer each trace happened
+to give. Each is a proxy for a decision. We measure the decision directly: at about twenty points in each
+reasoning trace we resample the model sixteen times from the exact prefix, and call a trace \emph{settled} once
+its futures converge on its final answer. At the same points we force an answer and record every layer's
+hidden state. This separates two notions that prior work conflates: an outcome can be \emph{settled}, fixed by
+the prefix, before it is \emph{known}, available on demand. We release Trajelysis, an open tool that runs this
+protocol for any Hugging Face model and dataset and renders every trace as a river of possible futures. On
+problems a model solves only sometimes, wrong traces leave an open start and drift to their error over many
+steps, few of which pass as forks, in both models we test. Scored fairly, using only what is available at the
+cut and comparing cuts within a problem, hidden-state probes add little to position and token entropy for telling
+when a trace settles: most of their apparent skill is knowing which problems stay open.
+\end{abstract}
+
+\section{Introduction}
+
+Chain-of-thought text is a weak record of when a model reaches its answer. Models produce long justifications
+for answers they could have given at once~\citep{boppana2026theater,li2026performative}, and answers can be
+decoded from hidden states before they are written~\citep{zhang2025know,cox2026posthoc}. These findings rest on
+proxies for a decision. Forcing an answer~\citep{lanham2023faithfulness} asks what the model would say if stopped;
+the logit lens and linear probes ask what is decodable now. Han et al.~\citep{han2026decodability} show that a
+decodable answer need not be a decision: a probe can read what is about to be written.
+
+A behavioural definition is available. If we sample the model many times from a prefix and nearly all
+continuations reach the same answer, the outcome no longer depends on what is sampled next; the prefix has
+decided it. Resampling has been used to find \emph{forking tokens}~\citep{bigelow2024forking}, to rank the
+importance of reasoning sentences~\citep{bogdan2025anchors,macar2025branches}, and made cheaper by modelling
+its noise~\citep{bigelow2026fast}. These studies stay outside the model. Probing studies stay inside it and do
+not resample. The one bridge, Zur et al.~\citep{zur2025road}, trained probes to predict resampled outcome
+distributions on ten multiple-choice questions with a 3B instruction model.
+
+We join the two at the scale of thinking models on free-form problems. On every trace we measure four clocks
+at the same cuts: when resampled futures settle on the final answer (\emph{settled}); when the answer is first
+written as a result (\emph{written}); when a forced answer gives it and keeps giving it (\emph{forced}); and
+when a linear probe on hidden states forecasts settling (\emph{predicted}). Our contributions are:
+
+\begin{enumerate}
+  \item \textbf{A measurement protocol and tool.} Trajelysis samples traces, resamples their prefixes, forces
+  answers and captures hidden states in one resumable pipeline, groups equivalent answers with a symbolic
+  checker, and renders each trace as a river of futures (Figure~\ref{fig:river}).
+  \item \textbf{Settled is not known.} Crossing the two tests at every cut splits reasoning into four phases:
+  undecided, tentative (known but not settled), computing (settled but not known) and performative (settled and
+  known). Prior estimates of performative reasoning measure the known axis alone.
+  \item \textbf{Wrong answers are built, not chosen.} On problems a model solves only sometimes, traces that end
+  wrong start with most futures still reaching the reference answer and drift to their error over many steps,
+  few of which pass a fork test. On MMLU-Pro, by contrast, wrong traces start wrong.
+  \item \textbf{A fair test of latent readouts.} Scored only on what a monitor has at the cut and within
+  problems, hidden-state probes add little to position and token entropy for telling when a trace settles;
+  most of their pooled skill is knowing which problems stay open. A comparison that looks ahead reports a gain
+  of $+0.27$ AUROC that the fair one does not.
+  \item \textbf{What marks a fork.} We test which signals from a single forward pass point at the steps where
+  futures change: hidden-state movement, jumps in the probe's forecast, and the token entropy that work on
+  forking tokens relies on~\citep{wang2025entropy}.
+\end{enumerate}
+
+\section{Method}\label{sec:method}
+
+\paragraph{Traces and cuts.} For each problem we sample $K$ traces at the model's recommended temperature.
+For each finished trace with final answer $a$ we choose up to $C$ cuts: prefix lengths that end a line or
+sentence inside the reasoning span, spread evenly in tokens, always including the empty prefix and the full
+reasoning. A cut $c$ shows the model the prompt and the first $p_c$ generated tokens.
+
+\paragraph{Resampled futures.} From each cut we draw $S$ continuations with the same sampling parameters and
+the same total token budget as the trace. Final answers are extracted and grouped into equivalence classes
+with Math-Verify, so $\tfrac12$, $0.5$ and \verb|\dfrac{1}{2}| form one outcome. Continuations that exhaust the
+budget give no answer and are excluded. This yields an outcome distribution $o_c$, from which
+\[
+  \pi_c = o_c(a), \qquad v_c = o_c(a^\star), \qquad H_c = H(o_c),
+\]
+the commitment to the trace's own answer, the Monte Carlo value of the prefix against the reference answer
+$a^\star$ (as used to label process rewards~\citep{wang2024shepherd}), and the outcome entropy.
+
+\paragraph{Clocks.} A trace is \emph{settled} from the first cut after which $\pi_c \ge \theta$ at every later
+cut ($\theta = 0.8$). At each cut we also close the reasoning, append a short instruction to answer, and draw
+four forced answers; the \emph{forced} clock is the first cut after which at least three of four give $a$. The
+\emph{written} clock is the first cut whose prefix declares $a$ as the answer (``the answer is $a$'',
+\texttt{\textbackslash boxed\{$a$\}}); a looser variant, the first cut where $a$ appears as the result of a
+step (after \texttt{=} or \emph{is}), defines the control subset below. The \emph{predicted} clock applies the settled rule to a probe's
+out-of-fold forecast of $\pi_c$.
+
+\paragraph{Phases.} At each cut, \emph{settled} means $\pi_c \ge \theta$ and \emph{known} means at least three
+of four forced answers equal $a$. The tokens up to the next cut take the phase of the pair: undecided
+(neither), tentative (known only), computing (settled only) or performative (both).
+
+\paragraph{Forks.} Adjacent cuts form a fork when the Jensen-Shannon divergence between their outcome
+distributions exceeds 0.1 bits and a permutation test on the pooled samples gives $p \le 0.01$.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/river.pdf}
+  \caption{One trace's futures. At each cut, the bands give the share of 16 resampled continuations that reach
+  each answer; the reference answer is green. The strip below gives the phase of each stretch of reasoning
+  (light to dark: undecided, tentative, computing, performative). The trace forks before settling, and the
+  text declares the answer only at the end.}
+  \label{fig:river}
+\end{figure}
+
+\paragraph{Probes.} At every cut and layer we record the residual stream at the last prefix token. Ridge
+probes, with the penalty chosen by generalised cross-validation, predict $\pi_c$, $v_c$ and $H_c$ out of fold,
+with folds grouped by problem. We report within-trace $R^2$, which subtracts each trace's mean from target and
+prediction and so ignores which problems are easy. Since each target is a proportion over $S$ samples, no
+predictor can exceed the ceiling $1 - \overline{\hat p(1-\hat p)/(S-1)} / \mathrm{Var}(\hat p)$. For settledness we
+report AUROC within problems: the pair-weighted mean, over problems, of the AUROC among that problem's cuts.
+Baselines on the same folds use only what a monitor has at the cut: position and token entropy (mean and over the
+last 32 tokens), and the agreement and entropy of the four forced answers. None uses the trace's length, its final
+answer or the reference answer. To ask whether hidden states add to position and entropy, rather than replace them,
+we stack: the probes' out-of-fold forecasts join the text features in a second ridge fitted on the same folds.
+Gains come with 95\% intervals from resampling problems. A control subset keeps
+the cuts where the final answer is neither written as a result nor written by the next cut.
+
+\input{results.tex}
+\input{discussion.tex}
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+\end{document}

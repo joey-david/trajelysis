@@ -1,0 +1,20 @@
+\section{Setup}
+
+\paragraph{Models.} Qwen3-1.7B in thinking mode~\citep{qwen3} and DeepSeek-R1-Distill-Qwen-1.5B~\citep{deepseekr1},
+sampled at temperature 0.6 and top-$p$ 0.95 (top-$k$ 20 for Qwen3), as their authors recommend. Sampling uses
+vLLM~\citep{kwon2023vllm} with prefix caching; hidden states come from one teacher-forced Transformers pass per
+trace.
+
+\paragraph{Problem sets.} \emph{Standard}: 120 problems drawn at random from MATH-500 levels
+3--5~\citep{hendrycks2021math,lightman2023verify}, two traces each, with an 8,192-token budget.
+\emph{Contested}: the model's own hard cases. From a pool of 467 problems (MATH-500 levels 3--5, AIME 2024 and
+2025, AMC 2023) we draw eight traces per problem with a 12,288-token budget, keep the problems whose finished
+traces reach the reference answer between 10\% and 90\% of the time, and branch traces from each, alternating
+correct and wrong ones so both outcomes are represented: up to six per problem for Qwen3-1.7B, two for R1-Distill
+(plus 19 left from an earlier draw of four). This follows the practice of studying problems of
+intermediate difficulty~\citep{bogdan2025anchors}, chosen per model. \emph{MMLU-Pro}: 120 multiple-choice
+questions~\citep{wang2024mmlupro}, two traces each, as a domain beyond mathematics with a closed answer set.
+
+\paragraph{Measurement.} Each finished trace is cut at up to $C=20$ points; each cut gets $S=16$ continuations
+and four forced answers. Hidden states are recorded at every layer at each cut, and at one middle layer every
+eight tokens for the trajectory views.
