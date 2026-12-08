@@ -1,0 +1,35 @@
+# When does Qwen3-1.7B decide on MATH-500 (levels 3-5)?
+name: qwen3-1.7b-math500
+
+model:
+  name: Qwen/Qwen3-1.7B
+  backend: vllm
+  max_model_len: 12288
+
+dataset:
+  path: HuggingFaceH4/MATH-500
+  split: test
+  adapter: math_qa
+  filters: {level: [3, 4, 5]}
+  shuffle_seed: 0
+  sample_limit: 120
+
+prompt:
+  instruction: "Please reason step by step, and put your final answer within \\boxed{}."
+  chat_template_kwargs: {enable_thinking: true}
+
+task:
+  answer: boxed
+  think_end: "</think>"
+
+sampling:
+  traces_per_item: 2
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 20
+  max_new_tokens: 8192
+
+branching:
+  max_cuts: 20
+  samples: 16
+  forced_samples: 4

@@ -1,0 +1,31 @@
+# Multiple choice: MMLU-Pro (ten options), answers read as a letter.
+name: qwen3-1.7b-mmlupro
+
+model:
+  name: Qwen/Qwen3-1.7B
+  backend: vllm
+  max_model_len: 12288
+
+dataset:
+  path: TIGER-Lab/MMLU-Pro
+  split: test
+  adapter: mmlu_pro
+  shuffle_seed: 0
+  sample_limit: 120
+
+prompt:
+  instruction: "Think step by step, then give the letter of the correct option within \\boxed{}."
+  chat_template_kwargs: {enable_thinking: true}
+
+task:
+  answer: choice
+  think_end: "</think>"
+
+sampling:
+  traces_per_item: 2
+  max_new_tokens: 8192
+
+branching:
+  max_cuts: 20
+  samples: 16
+  forced_samples: 4

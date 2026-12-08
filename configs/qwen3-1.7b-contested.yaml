@@ -1,0 +1,39 @@
+# Problems Qwen3-1.7B sometimes gets wrong. Eight traces per problem estimate how
+# often it solves each one; only problems solved by 10-90% of finished traces are
+# branched, one correct and one wrong trace each, so both outcomes are studied.
+name: qwen3-1.7b-contested
+
+model:
+  name: Qwen/Qwen3-1.7B
+  backend: vllm
+  max_model_len: 16384
+
+dataset:
+  split: test
+  sources:
+    - {path: HuggingFaceH4/MATH-500, adapter: math_qa, filters: {level: [3, 4, 5]}}
+    - {path: HuggingFaceH4/aime_2024, split: train, adapter: aime}
+    - {path: yentinglin/aime_2025, split: train, adapter: aime}
+    - {path: math-ai/amc23, split: test, adapter: plain, id_prefix: amc23_}
+
+prompt:
+  instruction: "Please reason step by step, and put your final answer within \\boxed{}."
+  chat_template_kwargs: {enable_thinking: true}
+
+task:
+  answer: boxed
+  think_end: "</think>"
+
+sampling:
+  traces_per_item: 8
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 20
+  max_new_tokens: 12288
+
+branching:
+  max_cuts: 20
+  samples: 16
+  forced_samples: 4
+  select: {solve_rate: [0.1, 0.9], per_item: 6}
+  batch_traces: 8  # long traces: small chunks so progress is saved well within a 2 h job
