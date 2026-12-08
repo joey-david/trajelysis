@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trajelysis</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M2 26 C10 26 12 6 30 6' stroke='%2313795B' stroke-width='4' fill='none'/%3E%3Cpath d='M2 26 C12 26 16 18 30 18' stroke='%23D2551E' stroke-width='4' fill='none'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <link rel="stylesheet" href="app.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/plotly.js-gl3d-dist-min@2.35.2/plotly-gl3d.min.js"></script>
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="wordmark" href="#/" aria-label="Trajelysis home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 26 C10 26 12 6 30 6"/><path d="M2 26 C12 26 16 18 30 18"/></svg>
+      <span>Trajelysis</span>
+    </a>
+    <nav class="views" aria-label="Views">
+      <a href="#/" data-view="atlas">Findings</a>
+      <a href="#/trace" data-view="trace">Traces</a>
+      <a href="#/latent" data-view="latent">Latent paths</a>
+      <a href="#/compare" data-view="compare" hidden>Compare runs</a>
+    </nav>
+    <p class="run-id" id="run-id"></p>
+  </header>
+
+  <main id="app" tabindex="-1">
+    <p class="loading">Loading run…</p>
+  </main>
+
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

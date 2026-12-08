@@ -1,0 +1,29 @@
+# A minutes-long end-to-end check on a laptop (Transformers backend).
+name: smoke
+
+model:
+  name: Qwen/Qwen3-0.6B
+  backend: hf
+  dtype: float16
+  device_map: mps
+
+dataset:
+  source: jsonl
+  path: configs/smoke.jsonl
+  adapter: plain
+
+prompt:
+  instruction: "Put your final answer within \\boxed{}."
+  chat_template_kwargs: {enable_thinking: true}
+
+sampling:
+  traces_per_item: 1
+  max_new_tokens: 2500
+
+branching:
+  max_cuts: 3
+  samples: 3
+  forced_samples: 2
+
+capture:
+  token_stride: 8
