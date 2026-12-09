@@ -211,8 +211,8 @@ export class Space {
   /* ---------- moving about ---------- */
 
   /** Frame a map rectangle of a group. */
-  fly(r: Rect, g: number): void {
-    if (this.mode === "2d") { this.view.fit(r); return; }
+  fly(r: Rect, g: number, glide = false): void {
+    if (this.mode === "2d") { this.view.fit(r, false, 0.08, glide); return; }
     if (this.mode !== "3d") return;
     // A module spread over several cards: aim at the middle of them.
     const cards = this.layout.groups.map((gr, i) => ({ gr, i }))

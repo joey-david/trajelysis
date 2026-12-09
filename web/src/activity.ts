@@ -1,11 +1,12 @@
-// How hard each MLP neuron and attention head fired at the last token of the latest prompt, or so far in a
-// stepped pass, to light their lines and bands on the map: a neuron's line through gate, up and down, a head's
-// band through q and o.
+// What the model did, to light the map: how hard each MLP neuron and attention head fired, how much each part of
+// the current layer's matrices carried (|weight × input|), and the residual stream entering and leaving each
+// layer. Strength is a heat ramp, the same everywhere on the page; the weights' blue and orange stay for weights.
+//
+// It comes from the latest prompt an agent ran, or from a stepped pass, lit up to where the pass stands.
 
 import type { Placed } from "./layout";
+import { FIRST_NORMS } from "./layout";
 import { layerOf } from "./targets";
-
-interface Values { byLayer: Map<number, Float32Array>; lo: number; hi: number }
 
 export interface Packed { shape: number[]; data: string }
 
@@ -14,26 +15,26 @@ export function unpack(p: Packed): Float32Array {
   return Float32Array.from(half, halfToFloat);
 }
 
-async function fetchValues(role: "down" | "o"): Promise<Values | null> {
-  const r = await (await fetch(`/api/activations?role=${role}`)).json();
-  if (!r.layers) return null;
-  const all = unpack(r);
-  const byLayer = new Map<number, Float32Array>();
-  (r.paths as string[]).forEach((p, i) => byLayer.set(layerOf(p), all.subarray(i * r.neurons, (i + 1) * r.neurons)));
-  return scaled(byLayer, role === "down" ? 0.9 : 0.5);
-}
+/** Matplotlib's inferno, sampled at tenths: dark violet for weak, through red and orange, to pale yellow. */
+const INFERNO = ["#000004", "#160b39", "#420a68", "#6a176e", "#932667", "#bc3754", "#dd513a", "#f37819", "#fca50a", "#f6d746", "#fcffa4"]
+  .map((h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)));
 
-/** Dark up to the `floor` quantile of sizes, full at the 99.5th percentile: typical units stay dark (most neurons
- *  fire a little, so their floor is higher than the heads'), and a few huge ones don't wash out the rest. */
-function scaled(byLayer: Map<number, Float32Array>, floor: number): Values | null {
-  if (!byLayer.size) return null;
-  const all = Float32Array.from([...byLayer.values()].flatMap((a) => Array.from(a)));
-  const mags = Float32Array.from(all, Math.abs).sort();
-  const lo = mags[Math.floor(mags.length * floor)], hi = mags[Math.floor(mags.length * 0.995)];
-  return { byLayer, lo, hi: hi > lo ? hi : lo + 1 };
+/** The heat colour of t in 0..1, as [r, g, b]. The ramp's darkest fifth is skipped: it would vanish on the page. */
+export function heat(t: number): [number, number, number] {
+  const x = (0.2 + 0.8 * Math.min(1, Math.max(0, t))) * 10, i = Math.min(9, Math.floor(x)), f = x - i;
+  return [0, 1, 2].map((k) => Math.round(INFERNO[i][k] + (INFERNO[i + 1][k] - INFERNO[i][k]) * f)) as [number, number, number];
 }
+export const heatCss = (t: number, a = 1) => `rgba(${heat(t).join(",")},${a})`;
 
-const NEURON_ROLES = new Set(["gate", "up", "gate_up", "down"]), HEAD_ROLES = new Set(["q", "o"]);
+/** A log scale from `lo` (0) to `hi` (1): units an order of magnitude apart get clearly different colours. */
+interface Scale { lo: number; hi: number }
+const quantile = (sorted: Float32Array, q: number) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
+function scaleOf(values: Float32Array[], floor: number): Scale {
+  const mags = Float32Array.from(values.flatMap((a) => Array.from(a, Math.abs))).sort();
+  const lo = Math.max(quantile(mags, floor), 1e-6), hi = quantile(mags, 0.998);
+  return { lo, hi: Math.max(hi, lo * 1.5) };
+}
+const level = (v: number, s: Scale) => Math.min(1, Math.max(0, Math.log(Math.abs(v) / s.lo) / Math.log(s.hi / s.lo)));
 
 /** Where a stepped pass stands: layer `index` in running order (-1 before the first, the layer count after the
  *  last), and how far into it: 0 heads, 1 attention, 2 neurons, 3 the whole layer. */
@@ -45,46 +46,162 @@ export interface Pass {
   heads: Record<string, Packed>; // by running index
   neurons: Record<string, Packed>;
   attn: Record<string, Packed>;
+  resid: Record<string, { in?: Packed; mid?: Packed; out?: Packed }>;
 }
 
+/** A layer's flow maps from /api/flow: |W x| summed into cells, [out, in], 0..255. */
+export type Flow = Record<string, { path: string; shape: [number, number]; data: string }>;
+
+/** What to paint over one matrix: a grid of heat (rows × cols, row-major, 0..255) laid over the whole tensor. */
+export interface HeatMap { key: string; data: Uint8Array; rows: number; cols: number; alpha: number }
+
+const NEURON_ROLES = new Set(["gate", "up", "gate_up", "down"]), HEAD_ROLES = new Set(["q", "o"]);
+const leaf = (path: string) => path.slice(path.lastIndexOf(".") + 1);
+
 export class Activity {
-  private neurons: Values | null = null;
-  private heads: Values | null = null;
-  private step: Step | null = null;
-  private running = new Map<number, number>(); // layer -> its first running index
+  private neurons = new Map<number, Float32Array>(); // by layer: its latest run in the pass
+  private heads = new Map<number, Float32Array>();
+  private resid = new Map<number, { in?: Float32Array; mid?: Float32Array; out?: Float32Array }>();
+  private finalOut: Float32Array | null = null;
+  private scales: { neurons: Scale; heads: Scale } = { neurons: { lo: 1, hi: 2 }, heads: { lo: 1, hi: 2 } };
+  private flow: { layer: number; maps: Flow } | null = null;
+  private current = -1; // the layer running now, drawn fully; layers already run a little fainter
+  private sub = 3; // and how far into it
+  version = 0; // bumped whenever what is lit changes, so textures are remade
 
-  async load(): Promise<void> {
-    [this.neurons, this.heads] = await Promise.all([fetchValues("down"), fetchValues("o")]);
-    this.step = null;
-  }
-
-  /** Light a stepped pass up to where it stands: what has run lit, the current part brightest, the rest dark. */
-  setPass(pass: Pass, step: Step | null): void {
-    const by = (rec: Record<string, Packed>, floor: number) => {
-      const m = new Map<number, Float32Array>();
-      for (const [i, v] of Object.entries(rec)) if (!m.has(pass.order[Number(i)])) m.set(pass.order[Number(i)], unpack(v));
-      return scaled(m, floor);
+  /** The latest prompt an agent ran: every layer, nothing current. */
+  async load(): Promise<boolean> {
+    const get = async (role: string) => (await fetch(`/api/activations?role=${role}`)).json();
+    const [n, h] = await Promise.all([get("down"), get("o")]);
+    if (!n.layers) return false;
+    const split = (r: { paths: string[]; neurons: number } & Packed) => {
+      const all = unpack(r), m = new Map<number, Float32Array>();
+      r.paths.forEach((p, i) => m.set(layerOf(p), all.subarray(i * r.neurons, (i + 1) * r.neurons)));
+      return m;
     };
-    this.neurons = by(pass.neurons, 0.9);
-    this.heads = by(pass.heads, 0.5);
-    this.running = new Map();
-    pass.order.forEach((l, i) => { if (!this.running.has(l)) this.running.set(l, i); });
-    this.step = step;
+    this.neurons = split(n);
+    this.heads = h.layers ? split(h) : new Map();
+    this.resid = new Map();
+    this.finalOut = null;
+    this.flow = null;
+    this.current = -1;
+    this.rescale();
+    return true;
   }
 
-  /** Brightness 0..1 of group i of a matrix, or null if the matrix has no recorded activity. */
-  level(p: Placed): ((i: number) => number) | null {
-    const role = p.node.role ?? "";
-    const v = NEURON_ROLES.has(role) ? this.neurons : HEAD_ROLES.has(role) ? this.heads : null;
-    const layer = layerOf(p.node.path), a = v?.byLayer.get(layer);
-    if (!v || !a) return null;
-    let k = 1;
-    if (this.step) {
-      const at = this.running.get(layer), part = NEURON_ROLES.has(role) ? 2 : 0;
-      if (at === undefined || at > this.step.index || (at === this.step.index && part > this.step.sub)) return null;
-      if (at < this.step.index) k = 0.45; // already run: dimmer than the part running now
+  /** A stepped pass up to where it stands. */
+  /** Scores per unit (a concept lookup), every layer at once. */
+  setUnits(neurons: Map<number, Float32Array>, heads: Map<number, Float32Array>, floors?: [number, number]): void {
+    this.neurons = neurons;
+    this.heads = heads;
+    this.resid = new Map();
+    this.finalOut = null;
+    this.flow = null;
+    this.current = -1;
+    this.rescale(floors);
+  }
+
+  /** A stepped pass as it stood at `step`: the point it is paused at, or an earlier one looked back at. */
+  setPass(pass: Pass, step: Step): void {
+    const ran = (i: number, sub: number) => i < step.index || (i === step.index && sub <= step.sub);
+    const indices = (rec: object) => Object.keys(rec).map(Number).sort((a, b) => a - b);
+    const byLayer = (rec: Record<string, Packed>, sub: number) => {
+      const m = new Map<number, Float32Array>();
+      for (const i of indices(rec)) if (ran(i, sub)) m.set(pass.order[i], unpack(rec[String(i)])); // a repeated layer shows its latest run
+      return m;
+    };
+    this.heads = byLayer(pass.heads, 0);
+    this.neurons = byLayer(pass.neurons, 2);
+    this.resid = new Map();
+    this.finalOut = null;
+    for (const i of indices(pass.resid)) {
+      const r = pass.resid[String(i)], get = (p: Packed | undefined, sub: number) => (p && ran(i, sub) ? unpack(p) : undefined);
+      if (!ran(i, 0)) continue;
+      this.resid.set(pass.order[i], { in: get(r.in, 0), mid: get(r.mid, 1), out: get(r.out, 3) });
+      if (i === pass.order.length - 1 && r.out && ran(i, 3)) this.finalOut = unpack(r.out);
     }
-    return (i) => k * Math.min(1, Math.max(0, (Math.abs(a[i % a.length]) - v.lo) / (v.hi - v.lo))); // gate_up: gate rows, then up
+    this.current = step.index >= 0 && step.index < pass.order.length ? pass.order[step.index] : -1;
+    this.sub = step.sub;
+    if (this.flow && this.flow.layer !== this.current) this.flow = null;
+    this.rescale();
+  }
+
+  setFlow(layer: number, maps: Flow): void {
+    if (layer !== this.current) return; // the pass moved on while it was being computed
+    this.flow = { layer, maps };
+    this.version++;
+  }
+
+  /** `floors`: the quantiles of neurons and heads where the ramp starts; below them nothing is lit. */
+  private rescale([n, h]: [number, number] = [0.75, 0.2]): void {
+    // Neurons: most fire a little, so the ramp starts at the 75th percentile; heads are few and mostly busy.
+    this.scales = { neurons: scaleOf([...this.neurons.values()], n), heads: scaleOf([...this.heads.values()], h) };
+    this.version++;
+  }
+
+  /** The heat to lay over a matrix or norm strip, or null where nothing ran. */
+  map(p: Placed): HeatMap | null {
+    const role = p.node.role ?? "", layer = layerOf(p.node.path);
+    const alpha = this.current < 0 || layer === this.current ? 1 : 0.6;
+    const early = layer === this.current && this.sub < 2 && NEURON_ROLES.has(role); // the MLP has not run yet
+    const flow = this.flow?.layer === layer && !early ? Object.values(this.flow.maps).find((f) => f.path === p.node.path) : undefined;
+    if (flow) {
+      const [o, i] = flow.shape, raw = Uint8Array.from(atob(flow.data), (c) => c.charCodeAt(0));
+      if (p.node.in_axis !== 0) return { key: `flow:${this.version}`, data: raw, rows: o, cols: i, alpha };
+      const t = new Uint8Array(raw.length); // GPT-2's Conv1D stores [in, out]
+      for (let r = 0; r < o; r++) for (let c = 0; c < i; c++) t[c * o + r] = raw[r * i + c];
+      return { key: `flow:${this.version}`, data: t, rows: i, cols: o, alpha };
+    }
+    const units = NEURON_ROLES.has(role) ? this.neurons.get(layer) : HEAD_ROLES.has(role) ? this.heads.get(layer) : undefined;
+    if (units && p.groups) {
+      const scale = NEURON_ROLES.has(role) ? this.scales.neurons : this.scales.heads, n = p.groups.count;
+      const data = Uint8Array.from({ length: n }, (_, k) => Math.round(255 * level(units[k % units.length], scale))); // gate_up: gate rows, then up
+      return p.groups.axis === 0 ? { key: `units:${this.version}`, data, rows: n, cols: 1, alpha } : { key: `units:${this.version}`, data, rows: 1, cols: n, alpha };
+    }
+    if (p.node.kind === "norm") {
+      const v = this.streamAt(p);
+      if (!v) return null;
+      const s = scaleOf([v], 0.5);
+      return { key: `stream:${this.version}`, data: Uint8Array.from(v, (x) => Math.round(255 * level(x, s))), rows: 1, cols: v.length, alpha };
+    }
+    return null;
+  }
+
+  /** The residual stream a norm reads: a layer's input before attention, its middle before the MLP, and the
+   *  last layer's output at the final norm. */
+  private streamAt(p: Placed): Float32Array | null {
+    const layer = layerOf(p.node.path);
+    if (layer < 0) return /(^|\.)(norm|ln_f|final_layernorm|final_layer_norm)$/.test(p.node.path) ? this.finalOut : null;
+    const r = this.resid.get(layer), name = leaf(p.node.path);
+    if (!r || /q_norm|k_norm/.test(name)) return null;
+    return (FIRST_NORMS.has(name) ? r.in : r.mid) ?? null;
+  }
+
+  /** A unit's value and its rank among its layer's units, for the hover card. */
+  about(p: Placed, i: number): { value: number; rank: number; count: number; unit: string; t: number } | null {
+    const role = p.node.role ?? "", layer = layerOf(p.node.path);
+    const units = NEURON_ROLES.has(role) ? this.neurons.get(layer) : HEAD_ROLES.has(role) ? this.heads.get(layer) : undefined;
+    if (!units) return null;
+    const v = units[i % units.length];
+    let rank = 1;
+    for (const x of units) if (Math.abs(x) > Math.abs(v)) rank++;
+    const neuron = NEURON_ROLES.has(role);
+    return { value: v, rank, count: units.length, unit: neuron ? "neuron" : "head", t: level(v, neuron ? this.scales.neurons : this.scales.heads) };
+  }
+
+  /** Every layer's neurons, in layer order, for the neuron view. */
+  neuronRows(): { names: string[]; rows: Float32Array[] } {
+    const layers = [...this.neurons.keys()].sort((x, y) => x - y);
+    return { names: layers.map(String), rows: layers.map((l) => this.neurons.get(l)!) };
+  }
+
+  /** How much a layer changed the stream, relative to its size: its attention's and its MLP's writes. */
+  writes(layer: number): { attention: number; mlp: number } | null {
+    const r = this.resid.get(layer);
+    if (!r?.in || !r.mid) return null;
+    const norm = (a: Float32Array) => Math.sqrt(a.reduce((s, x) => s + x * x, 0));
+    const diff = (a: Float32Array, b: Float32Array) => Math.sqrt(a.reduce((s, x, k) => s + (x - b[k]) ** 2, 0));
+    return { attention: diff(r.mid, r.in) / (norm(r.in) || 1), mlp: r.out ? diff(r.out, r.mid) / (norm(r.mid) || 1) : 0 };
   }
 }
 

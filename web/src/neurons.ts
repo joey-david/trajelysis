@@ -1,7 +1,8 @@
-// The neuron view: every MLP neuron of every layer, one row per layer, coloured by its output at the last token
-// of the latest prompt. Columns are binned to the screen; each bin shows its strongest neuron.
+// The neuron view: every MLP neuron of every layer, one row per layer, coloured by the size of its output at the
+// last token of the latest prompt, or of the stepped pass so far. Columns are binned to the screen; each bin
+// shows its strongest neuron.
 
-import { halfToFloat } from "./activity";
+import { halfToFloat, heat } from "./activity";
 import { layerOf } from "./targets";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -11,7 +12,8 @@ export class NeuronView {
   private layers = 0;
   private names: string[] = []; // each row's layer number
   private neurons = 0;
-  private scale = 1;
+  private lo = 1;
+  private hi = 2;
   private canvas = $<HTMLCanvasElement>("#neuron-map");
   private hint = $("#neurons .hint");
 
@@ -25,26 +27,33 @@ export class NeuronView {
 
   show(on: boolean): void {
     $("#neurons").hidden = !on;
-    if (on) this.load();
   }
 
   /** Fetch the latest run's activations (float16, layers × neurons) and redraw. */
   async load(): Promise<void> {
     const r = await (await fetch("/api/activations")).json();
-    if (!r.layers) {
+    if (!r.layers) { this.set([], []); return; }
+    const half = new Uint16Array(Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0)).buffer), all = Float32Array.from(half, halfToFloat);
+    this.set((r.paths as string[]).map((p) => String(layerOf(p))), (r.paths as string[]).map((_, i) => all.subarray(i * r.neurons, (i + 1) * r.neurons)));
+  }
+
+  /** Show these layers' neurons: one row each, named. */
+  set(names: string[], rows: Float32Array[]): void {
+    if (!rows.length) {
       this.acts = null;
       this.hint.hidden = false;
       this.draw();
       return;
     }
-    const half = new Uint16Array(Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0)).buffer);
-    this.acts = Float32Array.from(half, halfToFloat);
-    this.layers = r.layers;
-    this.names = (r.paths as string[]).map((p) => String(layerOf(p)));
-    this.neurons = r.neurons;
-    // Colour scale: the 99.5th percentile of |activation|, so a few huge neurons don't wash out the rest.
+    this.neurons = rows[0].length;
+    this.acts = new Float32Array(rows.length * this.neurons);
+    rows.forEach((r, i) => this.acts!.set(r, i * this.neurons));
+    this.layers = rows.length;
+    this.names = names;
+    // A log scale from the median |output| (dark) to the 99.8th percentile (brightest), as on the map.
     const mags = Float32Array.from(this.acts, Math.abs).sort();
-    this.scale = mags[Math.floor(mags.length * 0.995)] || 1;
+    this.lo = Math.max(mags[Math.floor(mags.length * 0.5)], 1e-6);
+    this.hi = Math.max(mags[Math.floor(mags.length * 0.998)], this.lo * 1.5);
     this.hint.hidden = true;
     this.draw();
   }
@@ -72,13 +81,12 @@ export class NeuronView {
     for (let l = 0; l < this.layers; l++) {
       for (let b = 0; b < bins; b++) {
         const v = this.acts[l * this.neurons + this.strongest(l, b, bins)];
-        const k = Math.min(1, Math.sqrt(Math.abs(v) / this.scale));
-        // Same hues as the weight map: warm for positive, cool for negative, on the dark ground.
-        const [r, g, bl] = v >= 0 ? [255, 143, 61] : [69, 163, 255];
-        const o = (l * bins + b) * 4;
-        img.data[o] = 16 + (r - 16) * k;
-        img.data[o + 1] = 18 + (g - 18) * k;
-        img.data[o + 2] = 22 + (bl - 22) * k;
+        const k = Math.min(1, Math.max(0, Math.log(Math.abs(v) / this.lo) / Math.log(this.hi / this.lo)));
+        const [r, g, bl] = heat(k), o = (l * bins + b) * 4; // the page's heat ramp, faded into the ground when weak
+        const fade = Math.min(1, k * 3);
+        img.data[o] = 16 + (r - 16) * fade;
+        img.data[o + 1] = 18 + (g - 18) * fade;
+        img.data[o + 2] = 22 + (bl - 22) * fade;
         img.data[o + 3] = 255;
       }
     }

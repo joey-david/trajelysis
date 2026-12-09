@@ -7,6 +7,7 @@
 // becomes itself as its texels grow from 0.75 to 1.5 pixels, when it splits in turn. So zooming never pops.
 
 import * as THREE from "three";
+import { type Activity, type HeatMap, heat } from "./activity";
 import { type Layout, type Piece, type Placed, regionRect } from "./layout";
 import type { Space } from "./space";
 import type { Tile, Tiles, Want } from "./tiles";
@@ -30,6 +31,7 @@ const fragmentShader = /* glsl */ `
   uniform float ref;
   uniform float level;
   uniform float fade; // 1: look like the parent, 0: like this tile
+  uniform float dim;  // pushed back towards the ground while activity is shown over the weights
   varying vec2 vUv;
   const vec3 bg = vec3(0.063, 0.071, 0.086);
   const vec3 neutral = vec3(0.80, 0.83, 0.87);
@@ -52,8 +54,66 @@ const fragmentShader = /* glsl */ `
       vec2 pr = texture2D(parentTex, vec2(mix(parentRect.x, parentRect.z, cr.x), mix(parentRect.y, parentRect.w, cr.y))).rg;
       if (pr.y >= 0.0) c = mix(c, colour(pr, level + 1.0), fade);
     }
-    gl_FragColor = vec4(c, 1.0);
+    gl_FragColor = vec4(mix(c, bg, dim), 1.0);
   }`;
+
+// Activity over the weights: a grid of strengths (0..1) stretched over the whole tensor, coloured by the heat ramp
+// and more opaque the stronger it is. Its mipmaps keep each cell's strongest child, so a strong neuron among
+// thousands still shows when they share a pixel.
+const heatShader = /* glsl */ `
+  uniform sampler2D heat;
+  uniform sampler2D prev;  // what this matrix showed before the latest step, faded out over mixT
+  uniform float mixT;
+  uniform sampler2D ramp;
+  uniform vec4 uvRect;
+  uniform float transposed;
+  uniform float alpha;
+  varying vec2 vUv;
+  void main() {
+    vec2 d = vec2(vUv.x, 1.0 - vUv.y);
+    vec2 cr = transposed > 0.5 ? d.yx : d;
+    vec2 uv = vec2(mix(uvRect.x, uvRect.z, cr.x), mix(uvRect.y, uvRect.w, cr.y));
+    float t = mix(texture2D(prev, uv).r, texture2D(heat, uv).r, mixT);
+    if (t < 0.01) discard;
+    gl_FragColor = vec4(texture2D(ramp, vec2(t, 0.5)).rgb, alpha * (0.3 + 0.7 * t));
+  }`;
+
+/** A texture of a heat map whose mipmap levels each blend the maximum and the mean of the level below: one
+ *  strong unit among many still shows, but a busy part shows brighter than a quiet one. */
+function heatTexture(m: HeatMap): THREE.DataTexture {
+  const levels = [{ data: m.data, width: m.cols, height: m.rows }];
+  while (levels.at(-1)!.width > 1 || levels.at(-1)!.height > 1) {
+    const a = levels.at(-1)!, w = Math.max(1, a.width >> 1), h = Math.max(1, a.height >> 1);
+    const top = new Uint8Array(w * h), sum = new Float32Array(w * h), n = new Float32Array(w * h);
+    for (let y = 0; y < a.height; y++) {
+      const ty = Math.min(h - 1, Math.floor((y * h) / a.height));
+      for (let x = 0; x < a.width; x++) {
+        const o = ty * w + Math.min(w - 1, Math.floor((x * w) / a.width)), v = a.data[y * a.width + x];
+        top[o] = Math.max(top[o], v); sum[o] += v; n[o]++;
+      }
+    }
+    levels.push({ data: Uint8Array.from(top, (t, o) => Math.round(0.5 * t + (0.5 * sum[o]) / n[o])), width: w, height: h });
+  }
+  const t = new THREE.DataTexture(m.data, m.cols, m.rows, THREE.RedFormat, THREE.UnsignedByteType);
+  t.mipmaps = levels as unknown as THREE.DataTexture["mipmaps"];
+  t.generateMipmaps = false;
+  t.unpackAlignment = 1;
+  t.minFilter = THREE.NearestMipmapNearestFilter;
+  t.magFilter = THREE.NearestFilter;
+  t.needsUpdate = true;
+  return t;
+}
+
+const FADE = 300; // ms for activity to change from one step to the next
+
+function rampTexture(): THREE.DataTexture {
+  const data = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) data.set([...heat(i / 255), 255], i * 4);
+  const t = new THREE.DataTexture(data, 256, 1);
+  t.magFilter = t.minFilter = THREE.LinearFilter;
+  t.needsUpdate = true;
+  return t;
+}
 
 interface Source {
   key: string;
@@ -82,6 +142,14 @@ export class MapScene {
   private matrix = new THREE.Matrix4();
   private want: Want[] = [];
   private focal = 1;
+  private heats = new Map<string, { mesh: THREE.Mesh; material: THREE.ShaderMaterial; key: string; frame: number }>();
+  private textures = new Map<string, { key: string; texture: THREE.DataTexture; prev: THREE.DataTexture | null; born: number; frame: number }>();
+  /** True while activity is fading from one step to the next. */
+  animating = false;
+  private ramp = rampTexture();
+  private blank = heatTexture({ key: "", data: new Uint8Array(1), rows: 1, cols: 1, alpha: 0 }); // nothing lit
+  /** What to light over the weights, if anything; the weights then step back. */
+  activity: Activity | null = null;
 
   constructor(canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" });
@@ -110,6 +178,7 @@ export class MapScene {
       const top = topLevel(p.rows, p.cols), offset = space.offset(p.group);
       p.pieces.forEach((piece, i) => this.visit(cam, offset, p, piece, i, top, 0, 0, null));
     }
+    this.heat(space);
     for (const [key, q] of this.quads) {
       if (q.frame !== this.frame) {
         this.scene.remove(q.mesh);
@@ -176,6 +245,7 @@ export class MapScene {
           transposed: { value: p.transpose ? 1 : 0 },
           ref: { value: 1 },
           level: { value: src.level },
+          dim: { value: 0 },
         },
       });
       const mesh = new THREE.Mesh(this.geometry, material);
@@ -192,5 +262,67 @@ export class MapScene {
     const young = Math.max(0, 1 - (performance.now() - src.tile.born) / 300);
     if (young > 0 && parent) this.fading = true;
     q.material.uniforms.fade.value = parent ? Math.max(fade, young) : 0;
+    q.material.uniforms.dim.value = this.activity ? 0.6 : 0;
+  }
+
+  /** Lay the activity over every matrix and norm strip that has some. */
+  private heat(space: Space): void {
+    const a = this.activity;
+    this.animating = false;
+    if (a) {
+      for (const p of this.layout.placed) {
+        const m = a.map(p);
+        if (!m) continue;
+        let tex = this.textures.get(p.tensor);
+        if (tex?.key !== m.key) {
+          tex?.prev?.dispose();
+          tex = { key: m.key, texture: heatTexture(m), prev: tex?.texture ?? null, born: performance.now(), frame: 0 };
+          this.textures.set(p.tensor, tex);
+        }
+        // Fade from the last step's picture (or from nothing, for a part just lit) to this one.
+        const k = Math.min(1, (performance.now() - tex.born) / FADE);
+        if (k < 1) this.animating = true;
+        else if (tex.prev) { tex.prev.dispose(); tex.prev = null; }
+        tex.frame = this.frame;
+        const o = space.offset(p.group);
+        p.pieces.forEach((piece, i) => {
+          const id = `${p.tensor}#${i}`;
+          let h = this.heats.get(id);
+          if (!h) {
+            const material = new THREE.ShaderMaterial({
+              vertexShader, fragmentShader: heatShader, side: THREE.DoubleSide, transparent: true, depthWrite: false,
+              polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+              uniforms: { heat: { value: null }, prev: { value: null }, mixT: { value: 1 }, ramp: { value: this.ramp }, uvRect: { value: new THREE.Vector4() }, transposed: { value: 0 }, alpha: { value: 1 } },
+            });
+            const mesh = new THREE.Mesh(this.geometry, material);
+            mesh.frustumCulled = false;
+            mesh.renderOrder = 1;
+            this.scene.add(mesh);
+            h = { mesh, material, key: "", frame: 0 };
+            this.heats.set(id, h);
+          }
+          const [x, y, w, hh] = regionRect(p, piece, piece.r0, piece.r1, 0, p.cols);
+          h.mesh.scale.set(w, hh, 1);
+          h.mesh.position.set(x + w / 2 + o[0], -(y + hh / 2 + o[1]), o[2]);
+          const u = h.material.uniforms;
+          u.heat.value = tex!.texture;
+          u.prev.value = tex!.prev ?? this.blank;
+          u.mixT.value = k;
+          u.uvRect.value.set(0, piece.r0 / p.rows, 1, piece.r1 / p.rows);
+          u.transposed.value = p.transpose ? 1 : 0;
+          u.alpha.value = m.alpha;
+          h.frame = this.frame;
+        });
+      }
+    }
+    for (const [id, h] of this.heats) {
+      if (h.frame === this.frame) continue;
+      this.scene.remove(h.mesh);
+      h.material.dispose();
+      this.heats.delete(id);
+    }
+    for (const [tensor, t] of this.textures) {
+      if (t.frame !== this.frame) { t.texture.dispose(); t.prev?.dispose(); this.textures.delete(tensor); }
+    }
   }
 }

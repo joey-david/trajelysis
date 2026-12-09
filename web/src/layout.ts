@@ -71,7 +71,7 @@ const NAME: Record<string, string> = {
   embed_positions: "positions", lm_head: "lm_head", gate_up: "gate up", experts: "experts",
 };
 // The norms that come before attention in a layer; the others sit between attention and the MLP.
-const FIRST_NORMS = new Set(["input_layernorm", "ln_1", "attention_norm", "ln_attn", "norm1"]);
+export const FIRST_NORMS = new Set(["input_layernorm", "ln_1", "attention_norm", "ln_attn", "norm1"]);
 
 const leaf = (path: string) => path.slice(path.lastIndexOf(".") + 1);
 export const labelOf = (node: ModelNode) => {

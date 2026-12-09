@@ -38,15 +38,16 @@ export class View {
     return Math.min(this.maxScale, (1 - 2 * margin) * Math.min(this.width / r.w, this.height / r.h));
   }
 
-  fit(r: Rect, now = false, margin = 0.08): void {
+  /** `glide` keeps the zoom nearly level on the way, for short moves such as following a stepped pass. */
+  fit(r: Rect, now = false, margin = 0.08, glide = false): void {
     this.tx = r.x + r.w / 2;
     this.ty = r.y + r.h / 2;
     this.ts = this.fitScale(r, margin);
     this.anchor = null;
     this.flight = null;
     if (now) { this.jump(); return; }
-    const path = interpolateZoom([this.cx, this.cy, this.width / this.s], [this.tx, this.ty, this.width / this.ts]);
-    this.flight = { path, start: performance.now(), duration: Math.min(2200, Math.max(350, path.duration * 0.7)) };
+    const path = (glide ? (interpolateZoom as unknown as { rho(r: number): typeof interpolateZoom }).rho(0.4) : interpolateZoom)([this.cx, this.cy, this.width / this.s], [this.tx, this.ty, this.width / this.ts]);
+    this.flight = { path, start: performance.now(), duration: glide ? 520 : Math.min(2200, Math.max(350, path.duration * 0.7)) };
   }
 
   /** Wheel or drag during a flight take over from where the flight is. */

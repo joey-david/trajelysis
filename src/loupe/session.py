@@ -31,6 +31,7 @@ class Session:
         final = [n["path"] for n in nodes if n["kind"] == "norm" and not (stack and n["path"].startswith(stack["path"]))]
         self.live = Live(self.source, params, stack["path"] if stack else None, self.layers, final[-1] if final else None, device)
         self.stepper = Stepper(self.live)
+        self.log: list[dict] = []  # the editing tool calls made, in order: replaying them rebuilds the edits
         config = self.structure["model"]["config"]
         self.head_dim = int(config.get("head_dim") or config["hidden_size"] // config["num_attention_heads"])
         self.neurons = next((n["groups"]["count"] for n in nodes if n.get("role") == "down" and "groups" in n), 0)

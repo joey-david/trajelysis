@@ -1,9 +1,11 @@
 // Lines and words over the weights, each faded in by how large its subject is on screen: module outlines and
 // names, then head and neuron boundaries, then the grid of single weights, then their values. Outlines and names
 // are projected through the camera, so they follow the plates into the tower; the finer marks are for the map.
+// During a stepped pass it also draws the route through the layers and how much each part wrote to the stream.
 
-import type { Activity } from "./activity";
-import { type Layout, type Piece, type Placed, pieceSize } from "./layout";
+import { type Activity, type Step, heatCss } from "./activity";
+import { FIRST_NORMS, type Layout, type Piece, type Placed, pieceSize, regionRect } from "./layout";
+import { layerOf } from "./targets";
 import type { Tiles } from "./tiles";
 import type { Space } from "./space";
 import type { Rect, View } from "./view";
@@ -31,9 +33,15 @@ export class Overlay {
   private dpr = 1;
   selected: { rect: Rect; g: number } | null = null; // what a search or click found
   marks: { rect: Rect; g: number }[] = []; // skipped layers, edited neurons and heads
-  activity: Activity | null = null; // lights neurons and heads by how hard they fired on the latest prompt
   veil: { rect: Rect; g: number }[] = []; // a stepped pass: the parts not yet run, darkened
   current: { rect: Rect; g: number } | null = null; // and the part running now
+  route: { order: number[]; step: Step; activity: Activity } | null = null; // the pass's way through the layers
+  rows: { tensor: string; row: number; text: string; t: number }[] = []; // embedding or unembedding rows in play
+  pulse: { path: { x: number; y: number; g: number }[]; start: number } | null = null; // the pass travelling on a step
+  quiet = false; // the pass's marks hidden while something else (a word looked up) lights the map
+
+  /** True while something here moves, so the page keeps drawing. */
+  get animating(): boolean { return !!this.pulse && performance.now() - this.pulse.start < pulseTime(this.pulse.path.length) + 200; }
 
   constructor(private canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.ctx = canvas.getContext("2d")!;
@@ -51,14 +59,20 @@ export class Overlay {
     c.clearRect(0, 0, space.width, space.height);
     c.textBaseline = "top";
     c.fillStyle = "rgba(16,18,22,0.72)";
-    for (const v of this.veil) {
+    for (const v of this.quiet ? [] : this.veil) {
       const q = corners(space, v.rect, v.g);
       if (q) { polygon(c, q); c.fill(); }
     }
     this.frames(space);
-    if (this.current) {
+    if (this.route && !this.quiet) this.drawRoute(space, this.route);
+    if (!this.quiet) { this.drawRows(space); this.drawPulse(space); }
+    if (this.current && !this.quiet) {
       const q = corners(space, this.current.rect, this.current.g);
-      if (q) { c.strokeStyle = "rgb(200,255,90)"; c.lineWidth = 2; polygon(c, q); c.stroke(); }
+      if (q) {
+        c.strokeStyle = "rgba(255,255,255,0.95)"; c.lineWidth = 2; c.shadowColor = "rgba(255,255,255,0.5)"; c.shadowBlur = 12;
+        polygon(c, q); c.stroke();
+        c.shadowBlur = 0;
+      }
     }
     c.setLineDash([4, 3]);
     c.strokeStyle = "rgba(255,143,61,0.95)";
@@ -83,7 +97,6 @@ export class Overlay {
         const [w, h] = pieceSize(p, piece);
         const [sx, sy] = view.screenOf(piece.x, piece.y);
         if (sx > view.width || sy > view.height || sx + w * view.s < 0 || sy + h * view.s < 0) return;
-        if (p.groups && this.activity) this.glow(p, piece, view, this.activity);
         this.cells(p, piece, view);
         if (p.groups) this.groups(p, piece, view);
       });
@@ -166,27 +179,137 @@ export class Overlay {
     }
   }
 
-  /** Light each neuron's line or head's band by how hard it fired; where a pixel spans several, the strongest. */
-  private glow(p: Placed, piece: Piece, view: View, activity: Activity): void {
-    const level = activity.level(p);
-    if (!level) return;
-    const g = p.groups!, alongX = (g.axis === 0) === p.transpose;
-    const spacing = g.size * (g.axis === 0 ? p.rowScale : p.colScale) * view.s;
-    const [w, h] = pieceSize(p, piece);
-    const [sx, sy] = view.screenOf(piece.x, piece.y);
-    const start = alongX ? sx : sy, across0 = Math.max(alongX ? sy : sx, 0);
-    const across1 = Math.min(alongX ? sy + h * view.s : sx + w * view.s, alongX ? view.height : view.width);
-    const end = Math.min(start + g.count * spacing, alongX ? view.width : view.height);
-    const step = Math.max(1, spacing); // one stripe per group, or per pixel when groups are finer
-    const c = this.ctx;
-    for (let at = Math.max(start, start + Math.floor((0 - start) / step) * step); at < end; at += step) {
-      const i0 = Math.floor((at - start) / spacing), i1 = Math.min(g.count, Math.max(i0 + 1, Math.floor((at + step - start) / spacing)));
-      let k = 0;
-      for (let i = i0; i < i1; i++) k = Math.max(k, level(i));
-      if (k < 0.05) continue;
-      c.fillStyle = `rgba(200,255,90,${(0.15 + 0.65 * k).toFixed(3)})`;
-      if (alongX) c.fillRect(at, across0, step, across1 - across0);
-      else c.fillRect(across0, at, across1 - across0, step);
+  /** The pass's route: from the embedding through the layers in running order to the output, lit as far as it
+   *  has run, each hop as thick as the layer's change to the stream. Inside the layer running now, arrows from the
+   *  stream to attention, attention to the stream, and so on, labelled with how much each part wrote. */
+  private drawRoute(space: Space, { order, step, activity }: { order: number[]; step: Step; activity: Activity }): void {
+    const c = this.ctx, blocks = new Map<number, { rect: Rect; g: number }>();
+    for (const f of this.layout.frames) if (f.kind === "block" && /\.\d+$/.test(f.node.path)) blocks.set(layerOf(f.node.path), { rect: f, g: f.group });
+    const ends = (kind: string) => this.layout.frames.find((f) => f.kind === kind);
+    const first = ends("embedding"), last = ends("lm_head") ?? first;
+    const stops = [first && { rect: first as Rect, g: first.group }, ...order.map((l) => blocks.get(l)), last && { rect: last as Rect, g: last.group }];
+    const centre = (s: { rect: Rect; g: number } | undefined) => s && space.project(s.rect.x + s.rect.w / 2, s.rect.y + s.rect.h / 2, s.g);
+    const pts = stops.map(centre);
+    const ran = step.index + 1 + (step.sub === 3 ? 1 : 0); // hops fully behind the pass
+    c.lineCap = "round";
+    // On the flat map layers wrap into rows, so a route would cross everything: it is drawn in the tower only.
+    c.globalAlpha = space.t;
+    for (let k = 0; space.t > 0.01 && k + 1 < pts.length; k++) {
+      const a = pts[k], b = pts[k + 1];
+      if (!a || !b) continue;
+      const w = k >= 1 && k <= order.length ? activity.writes(order[k - 1]) : null;
+      const size = w ? Math.min(1, (w.attention + w.mlp) / 1.5) : 0.4;
+      const done = k < ran;
+      c.strokeStyle = done ? heatCss(0.35 + 0.65 * size, 0.85) : "rgba(233,237,242,0.18)";
+      c.lineWidth = done ? 1.5 + 4 * size : 1;
+      c.setLineDash(done ? [] : [3, 5]);
+      // A gentle bow, so hops between neighbours read as a path rather than a ruler line.
+      const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, dx = b[0] - a[0], dy = b[1] - a[1];
+      c.beginPath(); c.moveTo(a[0], a[1]); c.quadraticCurveTo(mx - dy * 0.12, my + dx * 0.12, b[0], b[1]); c.stroke();
+    }
+    c.setLineDash([]);
+    c.globalAlpha = 1;
+    if (step.index < 0 || step.index >= order.length) return;
+    // Inside the current layer: stream -> attention -> stream -> MLP -> stream.
+    const layer = order[step.index], parts = this.parts(layer), w = activity.writes(layer);
+    const hops: [Rect | undefined, Rect | undefined, number, string][] = [
+      [parts.inNorm, parts.attention, 0, ""], [parts.attention, parts.midNorm, 1, w ? `+${Math.round(100 * w.attention)}%` : ""],
+      [parts.midNorm, parts.mlp, 2, ""], [parts.mlp, parts.block && { ...parts.block, x: parts.block.x + parts.block.w, w: 0 }, 3, w && w.mlp ? `+${Math.round(100 * w.mlp)}%` : ""],
+    ];
+    const g = blocks.get(layer)?.g ?? -1, b0 = parts.block && corners(space, parts.block, g);
+    if (!b0 || Math.hypot(b0[1][0] - b0[0][0], b0[1][1] - b0[0][1]) < 280) return; // only once the layer is large
+    for (const [from, to, sub, label] of hops) {
+      if (!from || !to) continue;
+      // Level, at the middle of the height the two share.
+      const y = (Math.max(from.y, to.y) + Math.min(from.y + from.h, to.y + to.h)) / 2;
+      const a = space.project(from.x + from.w, y, g), b = space.project(to.x, y, g);
+      if (!a || !b) continue;
+      const live = sub <= step.sub;
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 6 && !label) continue;
+      c.strokeStyle = c.fillStyle = live ? "rgba(255,255,255,0.9)" : "rgba(233,237,242,0.25)";
+      c.lineWidth = live ? 2 : 1;
+      arrow(c, a, b);
+      if (label && live) this.label(`${label} of the stream`, (a[0] + b[0]) / 2 - 30, Math.min(a[1], b[1]) - 22, 1, 12, 600);
+    }
+  }
+
+  /** A layer's parts: its frame, attention and MLP frames, and the norms that read the stream before each. */
+  private parts(layer: number): { block?: Rect; attention?: Rect; mlp?: Rect; inNorm?: Rect; midNorm?: Rect } {
+    const out: { block?: Rect; attention?: Rect; mlp?: Rect; inNorm?: Rect; midNorm?: Rect } = {};
+    for (const f of this.layout.frames) {
+      if (layerOf(f.node.path) !== layer) continue;
+      if (f.kind === "block" && /\.\d+$/.test(f.node.path)) out.block = f;
+      else if ((f.kind === "attention" || f.kind === "mlp") && /\.\d+\.[^.]+$/.test(f.node.path)) out[f.kind] = f;
+    }
+    for (const p of this.layout.placed) {
+      if (p.node.kind !== "norm" || layerOf(p.node.path) !== layer || /q_norm|k_norm/.test(p.node.path)) continue;
+      const [x, y, w, h] = regionRect(p, p.pieces[0], 0, p.rows, 0, p.cols), r = { x, y, w, h };
+      if (FIRST_NORMS.has(p.node.path.slice(p.node.path.lastIndexOf(".") + 1))) out.inNorm = r; else out.midNorm ??= r;
+    }
+    return out;
+  }
+
+  /** A bright head travelling along the pass's way from the last stop to this one, with a fading tail. */
+  private drawPulse(space: Space): void {
+    const p = this.pulse;
+    if (!p || p.path.length < 2) return;
+    const pts = p.path.map((q) => space.project(q.x, q.y, q.g));
+    if (pts.some((q) => !q)) return;
+    const q = pts as [number, number][], len = [0];
+    for (let i = 1; i < q.length; i++) len.push(len[i - 1] + Math.hypot(q[i][0] - q[i - 1][0], q[i][1] - q[i - 1][1]));
+    const total = len.at(-1)!;
+    if (total < 4) return;
+    const k = Math.min(1, (performance.now() - p.start) / pulseTime(q.length)), head = (1 - (1 - k) ** 3) * total; // eases out
+    const fade = 1 - Math.max(0, (performance.now() - p.start - pulseTime(q.length)) / 200);
+    const pointAt = (d: number): [number, number] => {
+      let i = 1;
+      while (i < len.length - 1 && len[i] < d) i++;
+      const t = (d - len[i - 1]) / Math.max(1e-6, len[i] - len[i - 1]);
+      return [q[i - 1][0] + (q[i][0] - q[i - 1][0]) * t, q[i - 1][1] + (q[i][1] - q[i - 1][1]) * t];
+    };
+    const c = this.ctx, tail = Math.min(total, 260);
+    c.lineCap = "round";
+    for (let s = 0; s < 24; s++) { // the tail, thinning and fading behind the head
+      const d0 = head - (tail * (s + 1)) / 24, d1 = head - (tail * s) / 24;
+      if (d1 <= 0) break;
+      const [x0, y0] = pointAt(Math.max(0, d0)), [x1, y1] = pointAt(d1), w = 1 - s / 24;
+      c.strokeStyle = heatCss(0.6 + 0.4 * w, 0.9 * w * fade);
+      c.lineWidth = 1 + 4 * w;
+      c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke();
+    }
+    const [hx, hy] = pointAt(head), glow = c.createRadialGradient(hx, hy, 0, hx, hy, 16);
+    glow.addColorStop(0, `rgba(255,255,240,${fade})`); glow.addColorStop(0.35, heatCss(0.9, 0.6 * fade)); glow.addColorStop(1, heatCss(0.6, 0));
+    c.fillStyle = glow;
+    c.beginPath(); c.arc(hx, hy, 16, 0, 2 * Math.PI); c.fill();
+  }
+
+  /** Rows of the embedding or unembedding in play: the token being read, the candidates for the next. */
+  private drawRows(space: Space): void {
+    const c = this.ctx, labels: { text: string; x: number; y: number; at: number; w: number }[] = [];
+    for (const r of this.rows) {
+      const p = this.layout.placed.find((q) => q.tensor === r.tensor);
+      const piece = p?.pieces.find((q) => r.row >= q.r0 && r.row < q.r1);
+      if (!p || !piece) continue;
+      const [x, y, w, h] = regionRect(p, piece, r.row, r.row + 1, 0, p.cols);
+      const q = corners(space, { x, y, w, h }, p.group);
+      if (!q) continue;
+      c.strokeStyle = c.fillStyle = heatCss(r.t);
+      c.lineWidth = 2;
+      polygon(c, q); c.stroke();
+      if (Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]) < 3) continue; // a row seen edge-on
+      // Labelled outside the table, on its left, with a leader from the row.
+      const [ex, ey] = q[0].map((v, i) => (v + q[3][i]) / 2);
+      c.beginPath(); c.arc(ex, ey, 3, 0, 2 * Math.PI); c.fill();
+      c.font = "600 12px -apple-system, sans-serif";
+      const tw = c.measureText(r.text).width, outside = ex - 14 - tw >= 8; // inside the table when its left is off screen
+      labels.push({ text: r.text, x: outside ? ex - 14 - tw : ex + 10, y: ey - 7, at: ey, w: outside ? tw : -10 });
+    }
+    // Push labels apart so neighbouring rows stay readable.
+    labels.sort((a, b) => a.y - b.y).forEach((l, i) => { if (i) l.y = Math.max(l.y, labels[i - 1].y + 17); });
+    for (const l of labels) {
+      c.strokeStyle = "rgba(238,241,245,0.4)"; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(l.x + l.w + 3, l.y + 7); c.lineTo(l.x + l.w + 11, l.at); c.stroke();
+      this.label(l.text, l.x, l.y, 1, 12, 600);
     }
   }
 
@@ -227,6 +350,18 @@ export class Overlay {
 function corners(space: Space, r: Rect, g: number): [number, number][] | null {
   const q = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]].map(([x, y]) => space.project(x, y, g));
   return q.every((p) => p !== null) ? (q as [number, number][]) : null;
+}
+
+/** How long the pulse takes over a path of n points: longer journeys run faster per hop. */
+const pulseTime = (n: number) => Math.min(1100, 260 + 60 * Math.sqrt(n) * 4);
+
+function arrow(c: CanvasRenderingContext2D, a: [number, number], b: [number, number]): void {
+  const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+  c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0] - 6 * Math.cos(ang), b[1] - 6 * Math.sin(ang)); c.stroke();
+  c.beginPath(); c.moveTo(b[0], b[1]);
+  c.lineTo(b[0] - 9 * Math.cos(ang - 0.45), b[1] - 9 * Math.sin(ang - 0.45));
+  c.lineTo(b[0] - 9 * Math.cos(ang + 0.45), b[1] - 9 * Math.sin(ang + 0.45));
+  c.closePath(); c.fill();
 }
 
 function polygon(c: CanvasRenderingContext2D, q: [number, number][]): void {

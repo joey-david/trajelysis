@@ -18,9 +18,11 @@ from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
+from loupe.concept import lookup
 from loupe.session import Session
 from loupe.tiles import TILE
-from loupe.tools import TOOLS, Context, call, guide
+from loupe.probes import attention_grid, pass_diff, word_lens
+from loupe.tools import TOOLS, Context, call, guide, open_session, save_session
 
 STATIC = Path(__file__).parent / "static"
 
@@ -116,6 +118,51 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
         lens readings, head sizes, attention weights and neuron outputs (base64 float16)."""
         st = ctx.session.stepper
         return st.state() if st.thread else {"event": None}
+
+    @app.get("/api/concept")
+    def get_concept(text: str, source: str = "weights") -> dict:
+        """lookup_concept with every layer's scores, to light the map."""
+        try:
+            return lookup(ctx.session.live, ctx.session.stepper.history, text, source)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    def probe(f, *args):
+        try:
+            return f(*args)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/diff")
+    def get_diff() -> dict:
+        """compare_pass with every layer's changes, to light the map."""
+        s = ctx.session
+        return probe(pass_diff, s.live, s.stepper.ids, s.stepper.history)
+
+    @app.get("/api/attention")
+    def get_attention(layer: int, head: int) -> dict:
+        s = ctx.session
+        return probe(attention_grid, s.live, s.stepper.ids, layer, head)
+
+    @app.get("/api/wordlens")
+    def get_word_lens(text: str) -> dict:
+        s = ctx.session
+        return probe(word_lens, s.live, s.stepper.ids, s.stepper.history, text)
+
+    @app.get("/api/session")
+    def get_session() -> dict:
+        return save_session(ctx)
+
+    @app.post("/api/session")
+    def post_session(saved: dict = Body()) -> dict:
+        """Open a session file: its model, then its edits replayed."""
+        probe(open_session, ctx, saved)
+        return ctx.session.state()
+
+    @app.get("/api/flow")
+    def get_flow(index: int) -> dict:
+        """Flow maps of one layer of the paused pass (see Stepper.flow)."""
+        return ctx.session.stepper.flow(index)
 
     @app.get("/api/tools")
     def list_tools() -> list:

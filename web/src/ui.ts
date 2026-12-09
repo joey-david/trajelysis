@@ -1,5 +1,6 @@
 // The few controls around the map: where you are, what is under the cursor, search, and whether tiles are still on their way.
 
+import { type Activity, heatCss } from "./activity";
 import { type Frame, type Layout, labelOf, pieceSize } from "./layout";
 import { cellRect, formatValue } from "./overlay";
 import type { Pick, Space } from "./space";
@@ -16,6 +17,7 @@ const frameName = (f: Frame) => (f.kind === "block" ? `layer ${f.label}` : f.lab
 export class Ui {
   private fly: (r: Rect, g: number, select: boolean) => void = () => {};
   private pending = 0;
+  activity: Activity | null = null; // what lights the map, for the card's readout
 
   constructor(private s: Structure, private layout: Layout, private tiles: Tiles) {
     const m = s.model;
@@ -36,7 +38,8 @@ export class Ui {
     const { x, y, scale } = space.focus();
     const frames = this.framesAt(x, y).filter((f) => (f.w * scale > 0.5 * space.width || f.h * scale > 0.5 * space.height));
     const nav = $("#crumbs");
-    const parts = [`<button data-i="-1">${escape(this.s.model.ref.split("/").pop()!)}</button>`,
+    // The model is named beside the breadcrumb already, so its root is a "whole model" button.
+    const parts = [`<button data-i="-1" class="home" title="Whole model (0)"><svg viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg></button>`,
       ...frames.map((f, i) => `<button data-i="${i}">${escape(frameName(f))}</button>`)];
     const html = parts.join("<i>/</i>");
     if (nav.innerHTML !== html) {
@@ -64,6 +67,11 @@ export class Ui {
       ${fine ? `<div class="idx">${p.rows === 1 ? `[${col}]` : `[${row}, ${col}]`}${g ? `<span>${g.label} ${gi}</span>` : ""}</div>` :
         `<div class="idx">${p.rows === 1 ? p.cols : `${p.rows} × ${p.cols}`}<span>${compact(p.rows * p.cols)}</span></div>`}
       ${fine ? `<div class="val">${value === undefined ? "…" : formatValue(value)}</div>` : ""}`;
+    const about = g && this.activity?.about(p, gi);
+    if (about) {
+      const nth = (n: number) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][n % 10] ?? "th"}`;
+      card.insertAdjacentHTML("beforeend", `<div class="act"><i style="background:${heatCss(about.t)}"></i>${about.unit} ${gi} ${about.unit === "head" ? "wrote" : "fired"} ${formatValue(about.value)}<span>${about.rank === 1 ? "strongest" : `${nth(about.rank)} strongest`} of ${about.count}</span></div>`);
+    }
     card.hidden = false;
     const r = card.getBoundingClientRect();
     card.style.left = `${Math.min(px + 16, width - r.width - 8)}px`;
@@ -85,18 +93,18 @@ export class Ui {
 
   /** The button that copies a prompt for Claude Code, Codex or agy: where Loupe is and where its guide is. */
   operate(): void {
-    const button = $<HTMLButtonElement>("#operate"), label = button.textContent;
+    const button = $<HTMLButtonElement>("#operate"), text = button.querySelector("span")!, label = text.textContent;
     const prompt = () => `Loupe is running at ${location.origin} with ${this.s.model.ref} open, and I'm watching it in my browser. ` +
       `Read ${location.origin}/agent.md with curl and follow it to inspect and edit the model through Loupe's HTTP API. ` +
       `Then tell me you're connected and wait for my request.`;
     button.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(prompt());
-        button.textContent = "Copied: paste it into your agent";
+        text.textContent = "Copied: paste it into your agent";
       } catch {
-        button.textContent = "Could not copy";
+        text.textContent = "Could not copy";
       }
-      setTimeout(() => { button.textContent = label; }, 2000);
+      setTimeout(() => { text.textContent = label; }, 2000);
     });
   }
 

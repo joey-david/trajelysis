@@ -4,18 +4,20 @@
 // edits show here as they make them.
 
 import "./app.css";
-import { Activity } from "./activity";
+import { Activity, type Flow, type Packed, unpack } from "./activity";
 import { onState, watchState } from "./api";
-import { Chat } from "./chat";
+import { type Answer, Chat } from "./chat";
+import { Concept } from "./concept";
 import { buildLayout } from "./layout";
 import { Overlay, cellRect } from "./overlay";
 import { NeuronView } from "./neurons";
 import { Picker } from "./picker";
 import { MapScene } from "./scene";
 import { Space } from "./space";
-import { Targets } from "./targets";
+import { Targets, groupRect, layerOf } from "./targets";
 import { Tiles } from "./tiles";
 import type { Structure } from "./types";
+import type { Rect } from "./view";
 import { Ui } from "./ui";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -30,26 +32,110 @@ async function start(): Promise<void> {
   const ui = new Ui(structure, layout, tiles);
   const targets = new Targets(layout), neurons = new NeuronView();
   new Picker();
-  // A stepped answer lights its pass: what has run, the part running now, and a veil over the rest.
-  const chat = new Chat(), stepped = new Activity();
-  chat.onStep = (pass, step, follow) => {
-    if (pass && step) {
+  // What lights the map: a stepped answer's pass while the conversation is open, else the latest agent run if
+  // its switch is on. Both colour the weights by the heat ramp; a pass also veils what has not run yet, outlines
+  // the part running now, draws its route through the layers and marks the token rows read and in the running.
+  const config = structure.model.config;
+  const chat = new Chat(structure.model.ref, Number(config.num_hidden_layers ?? config.n_layer ?? 0), Number(config.num_attention_heads ?? config.n_head ?? 1));
+  const stepped = new Activity(), activity = new Activity(), changed = new Activity(), lit = $<HTMLButtonElement>("#lit");
+  let diffShown = false;
+  let passShown = false;
+  const concept = new Concept();
+  const light = () => {
+    // A word looked up, then what the edits changed, take over the map; the pass's marks step aside meanwhile.
+    const over = concept.lit ? { a: concept.lit, label: `tied to “${concept.text}”` } : diffShown ? { a: changed, label: "changed by the edits" } : null;
+    const a = over?.a ?? (passShown ? stepped : lit.classList.contains("on") ? activity : null);
+    overlay.quiet = over !== null;
+    // The legend's activity key says what lights the map; only an agent's run can be switched off there.
+    const fixed = over !== null || passShown;
+    lit.hidden = !fixed && run === 0;
+    lit.classList.toggle("pass", fixed);
+    lit.querySelector("span")!.textContent = over ? over.label : passShown ? "activity" : litLabel;
+    scene.activity = a;
+    ui.activity = a;
+    if (neurons.open) refreshNeurons();
+    dirty = true;
+  };
+  concept.onChange = () => { if (concept.text) chat.suggestWord(concept.text); light(); };
+  chat.onDiff = (d) => {
+    diffShown = d !== null;
+    if (d) {
+      const byLayer = (rec: Record<string, Packed>) => new Map(Object.entries(rec).map(([l, p]) => [Number(l), unpack(p)]));
+      changed.setUnits(byLayer(d.map.neurons), byLayer(d.map.heads), [0.9, 0.5]);
+    }
+    light();
+  };
+  // A unit picked in the lookup: frame it with some of its neighbours, and outline it.
+  concept.onPick = (layer, role, index) => {
+    const p = layout.placed.find((q) => q.node.role === role && q.groups && layerOf(q.node.path) === layer);
+    if (!p) return;
+    const r = groupRect(p, index), wide = r.w < r.h, pad = (wide ? r.w : r.h) * (role === "down" ? 40 : 2);
+    space.fly(wide ? { x: r.x - pad, y: r.y, w: r.w + 2 * pad, h: r.h } : { x: r.x, y: r.y - pad, w: r.w, h: r.h + 2 * pad }, p.group);
+    overlay.selected = { rect: r, g: p.group };
+    dirty = true;
+  };
+  const refreshNeurons = () => {
+    const shown = concept.lit ?? (diffShown ? changed : passShown ? stepped : null);
+    if (shown) { const n = shown.neuronRows(); neurons.set(n.names, n.rows); } else neurons.load();
+  };
+  const embedding = layout.placed.find((p) => p.node.kind === "embedding"), unembedding = layout.placed.find((p) => p.node.kind === "lm_head") ?? embedding;
+  const shown = (t: string) => JSON.stringify(t).slice(1, -1);
+  let flowAt = "";
+  let stood: { pass: number; step: { index: number; sub: number } } | null = null; // where the pass was at the last step
+  // Follow: keep the running part in the free space (below the top bar, above the stepping bar, left of the
+  // conversation). While it is there and not tiny, the camera stays put; else it glides to frame the whole layer,
+  // so stepping through a layer's parts moves the view once per layer, not once per part.
+  const follow_ = (part: { rect: Rect; g: number }, layer: number | undefined) => {
+    const free = { x0: 0, y0: 64, x1: innerWidth - (document.body.classList.contains("talking") ? 364 : 0), y1: innerHeight - 150 };
+    const q = [[0, 0], [1, 0], [1, 1], [0, 1]].map(([u, v]) => space.project(part.rect.x + u * part.rect.w, part.rect.y + v * part.rect.h, part.g));
+    if (q.every((p) => p)) {
+      const xs = q.map((p) => p![0]), ys = q.map((p) => p![1]);
+      const inside = Math.min(...xs) >= free.x0 && Math.max(...xs) <= free.x1 && Math.min(...ys) >= free.y0 && Math.max(...ys) <= free.y1;
+      const big = Math.max(...xs) - Math.min(...xs) > 0.15 * (free.x1 - free.x0) || Math.max(...ys) - Math.min(...ys) > 0.15 * (free.y1 - free.y0);
+      if (inside && big) return;
+    }
+    const block = layer === undefined ? undefined : layout.frames.find((f) => f.kind === "block" && /\.\d+$/.test(f.node.path) && layerOf(f.node.path) === layer);
+    const r: Rect = block ?? part.rect, g = block ? block.group : part.g;
+    const fx = (free.x1 - free.x0) / innerWidth, top = free.y0 / innerHeight, fy = (free.y1 - free.y0) / innerHeight, h = r.h / fy;
+    space.fly({ x: r.x, y: r.y - top * h, w: r.w / fx, h }, g, true);
+  };
+  chat.onStep = (answer: Answer | null, pass, step, follow) => {
+    passShown = !!(answer && pass && step);
+    if (answer && pass && step) {
       stepped.setPass(pass, step);
-      overlay.activity = stepped;
       const where = targets.pass(pass.order, step);
       overlay.veil = where.veil;
       overlay.current = where.current;
-      if (follow && where.current) {
-        // Frame the part in the map left of the panel, not under it.
-        const r = where.current.rect, panel = 420 / innerWidth;
-        space.fly({ ...r, w: r.w / (1 - panel) }, where.current.g);
+      overlay.route = { order: pass.order, step, activity: stepped };
+      // The token being read, in the embedding; the likeliest next tokens, in the unembedding.
+      const ended = step.index >= pass.order.length, reading = answer.tokens[answer.tokens.length - 1 - (ended ? 1 : 0)];
+      const lens = [...answer.record!.lens].reverse().find((l) => l.top.length);
+      overlay.rows = [
+        ...(embedding && reading ? [{ tensor: embedding.tensor, row: reading[2], text: `reads “${shown(reading[0])}”`, t: 0.6 }] : []),
+        ...(unembedding && lens && step.index >= 0 ? lens.top.filter(([, p], k) => k === 0 || p >= 0.02).slice(0, 3).map(([w, p, id]) => ({ tensor: unembedding.tensor, row: id, text: `“${shown(w)}” ${Math.round(p * 100)}%`, t: 0.3 + 0.7 * p })) : []),
+      ];
+      // How much each part of the current layer's matrices carried: asked for once per stop.
+      const key = `${answer.pass}:${step.index}:${step.sub}:${answer.tokens.length}`;
+      if (step.index >= 0 && step.index < pass.order.length && key !== flowAt) {
+        flowAt = key;
+        fetch(`/api/flow?index=${step.index}`).then((r) => r.json()).then((maps: Flow) => { stepped.setFlow(pass.order[step.index], maps); dirty = true; });
       }
+      // The pass travels from where it last stood to here: a pulse runs along the way (not when looking back).
+      const from = stood && stood.pass === answer.pass ? stood.step : { index: -1, sub: 3 };
+      if (!stood || stood.pass !== answer.pass || from.index < step.index || (from.index === step.index && from.sub < step.sub)) {
+        overlay.pulse = { path: targets.route(pass.order, from, step), start: performance.now() };
+      }
+      stood = { pass: answer.pass, step };
+      if (follow && where.current) follow_(where.current, pass.order[step.index]);
     } else {
-      overlay.activity = lit.classList.contains("on") ? activity : null;
       overlay.veil = [];
       overlay.current = null;
+      overlay.route = null;
+      overlay.rows = [];
+      overlay.pulse = null;
+      stood = null;
     }
-    dirty = true;
+    light();
   };
   ui.operate();
   let dirty = true;
@@ -57,13 +143,12 @@ async function start(): Promise<void> {
   let pointer: { x: number; y: number } | null = null;
   tiles.onLoad = () => { arrived = true; };
   // Every tool call returns the edits in force: redraw edited tensors and mark edited neurons, heads and layers.
-  // A new run lights the neurons and heads that fired; the button in the legend turns that off and on.
-  const activity = new Activity(), lit = $<HTMLButtonElement>("#lit");
-  let run = 0, edits = "";
+  // A new run lights the neurons and heads that fired; the key in the legend turns that off and on.
+  let run = 0, edits = "", litLabel = "";
   lit.addEventListener("click", () => {
-    overlay.activity = overlay.activity ? null : activity;
-    lit.classList.toggle("on", overlay.activity !== null);
-    dirty = true;
+    if (lit.classList.contains("pass")) return; // a pass or a looked-up word is always shown lit
+    lit.classList.toggle("on");
+    light();
   });
   onState(async (s) => {
     tiles.setVersions(s.versions);
@@ -73,12 +158,9 @@ async function start(): Promise<void> {
     if (s.run && s.run.n !== run) {
       run = s.run.n;
       await activity.load();
-      overlay.activity = activity;
-      lit.hidden = false;
+      litLabel = `lit by “${s.run.prompt.length > 40 ? `${s.run.prompt.slice(0, 39)}…` : s.run.prompt}”`;
       lit.classList.add("on");
-      lit.querySelector("span")!.textContent = `Lit by “${s.run.prompt.length > 40 ? `${s.run.prompt.slice(0, 39)}…` : s.run.prompt}”`;
-      if (neurons.open) neurons.load();
-      dirty = true;
+      light();
     }
   });
   space.controls.addEventListener("change", () => { dirty = true; });
@@ -103,6 +185,7 @@ async function start(): Promise<void> {
   const modes = document.querySelectorAll<HTMLButtonElement>("#mode button");
   const setMode = (m: "2" | "3" | "n") => {
     neurons.show(m === "n");
+    if (m === "n") refreshNeurons();
     if (m === "3") space.to3D(); else if (m === "2") space.to2D();
     modes.forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
     dirty = true;
@@ -186,7 +269,7 @@ async function start(): Promise<void> {
   const loop = (now: number) => {
     const moving = space.update(Math.min(0.05, (now - last) / 1000));
     last = now;
-    if (moving || dirty || ((arrived || scene.fading) && now - drawn > 80)) {
+    if (moving || dirty || overlay.animating || scene.animating || ((arrived || scene.fading) && now - drawn > 80)) {
       dirty = arrived = false;
       drawn = now;
       scene.draw(space);

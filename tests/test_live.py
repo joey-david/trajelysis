@@ -9,7 +9,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, GPT2Config, PreTra
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 from loupe.session import Session
-from loupe.tools import Context, call
+from loupe.tools import Context, call, open_session, save_session
 
 
 CONFIGS = {
@@ -99,9 +99,22 @@ def test_stepped_answer(ctx):
     assert s.stepper.ids[s.stepper.prompt:].tolist() == expected.tolist()
 
     call(ctx, "start_answer", {"messages": msgs, "tokens": 1, "template": False})
-    while (r := call(ctx, "step", {"until": "op"}))["event"]["kind"] != "neurons":
-        pass
+    r = call(ctx, "step", {"to": {"index": 1, "kind": "neurons"}})  # run to a point of the pass
+    assert (r["event"]["kind"], r["event"]["index"]) == ("neurons", 1)
+    assert set(s.stepper.flow(1)) >= {"o", "down"} and set(s.stepper.record["resid"][1]) == {"in", "mid"}
     before = s.stepper.record["neurons"][r["event"]["index"]].copy()
     call(ctx, "poke", {"units": [0, 1, 2], "op": "set", "value": 0})
     assert (s.stepper.record["neurons"][r["event"]["index"]][:3] == 0).all() and before[:3].any()
     assert call(ctx, "step", {"until": "answer"})["event"]["kind"] == "done"
+    assert call(ctx, "compare_pass", {})["first_changed_layer"] is None  # nothing edited since
+    call(ctx, "skip_layers", {"layers": [1]})
+    assert call(ctx, "compare_pass", {})["kl"] > 0
+    saved = save_session(ctx)
+    call(ctx, "undo", {})
+    open_session(ctx, saved)  # replays the skip
+    assert [e["kind"] for e in call(ctx, "list_edits", {})] == ["layers"]
+    assert len(call(ctx, "word_lens", {"text": "a"})["columns"]) == len(s.stepper.history)
+    assert call(ctx, "attention_pattern", {"layer": 0, "head": 0, "k": 2})["reads"]
+    for source in ("weights", "answer"):  # a word's neurons and heads, from the weights and from this answer
+        found = call(ctx, "lookup_concept", {"text": "ab", "source": source, "k": 3})
+        assert len(found["neurons"]) == 3 and len(found["heads"]) == 3

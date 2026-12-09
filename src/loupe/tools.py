@@ -7,6 +7,7 @@ keeps the map in step with the model.
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import re
@@ -17,6 +18,8 @@ from typing import Any, Callable
 import numpy as np
 from huggingface_hub import HfApi
 
+from loupe.concept import lookup
+from loupe.probes import attention_grid, pass_diff, word_lens
 from loupe.session import Session
 
 EXPORTS = Path.home() / "loupe-exports"
@@ -197,6 +200,34 @@ def neuron_info(ctx: Context, layer: int, neuron: int) -> dict:
     return {"layer": layer, "neuron": neuron, **s.live.neuron(s.layer(layer), neuron)}
 
 
+def lookup_concept(ctx: Context, text: str, source: str = "weights", k: int = 20) -> dict:
+    out = lookup(ctx.session.live, ctx.session.stepper.history, text, source, k)
+    out.pop("map")  # for the page only
+    return out
+
+
+def compare_pass(ctx: Context) -> dict:
+    s = ctx.session
+    out = pass_diff(s.live, s.stepper.ids, s.stepper.history)
+    out.pop("map")  # for the page only
+    return out
+
+
+def attention_pattern(ctx: Context, layer: int, head: int, k: int = 5) -> dict:
+    """For each of the latest tokens, the earlier tokens one head reads most."""
+    s = ctx.session
+    g = attention_grid(s.live, s.stepper.ids, layer, head, last=16)
+    n = len(g["tokens"])
+    w = np.frombuffer(base64.b64decode(g["weights"]["data"]), np.float16).reshape(n, n)
+    return {"layer": layer, "head": head, "reads": [
+        {"token": g["tokens"][q], "top": [[g["tokens"][j], round(float(w[q, j]), 3)] for j in np.argsort(-w[q, : q + 1])[:k]]} for q in range(n)]}
+
+
+def lens_of_word(ctx: Context, text: str) -> dict:
+    s = ctx.session
+    return word_lens(s.live, s.stepper.ids, s.stepper.history, text)
+
+
 def export(ctx: Context, name: str = "") -> dict:
     s = ctx.session
     stem = name or f"{s.ref.split('/')[-1]}-edited"
@@ -218,15 +249,15 @@ def summary(ctx: Context, state: dict) -> dict:
     lens = next((x for x in reversed(r["lens"]) if x["top"]), None) if r else None
     return {"paused_at": where, "event": e, "pass": state["pass"],
             "answer_so_far": ctx.session.live.tokenizer.decode(s.ids[s.prompt:], skip_special_tokens=True),
-            "would_say_now": lens["top"] if lens else None, "chosen_token": r.get("token") if r else None}
+            "would_say_now": [t[:2] for t in lens["top"]] if lens else None, "chosen_token": r.get("token") if r else None}
 
 
 def start_answer(ctx: Context, messages: list[dict], tokens: int = 64, template: bool = True) -> dict:
     return summary(ctx, ctx.session.stepper.start(messages, max(1, min(tokens, 512)), template))
 
 
-def step(ctx: Context, until: str = "op") -> dict:
-    return summary(ctx, ctx.session.stepper.step(until))
+def step(ctx: Context, until: str = "op", to: dict | None = None) -> dict:
+    return summary(ctx, ctx.session.stepper.step(until, to))
 
 
 def poke(ctx: Context, units: list[int], op: str, value: float) -> dict:
@@ -280,10 +311,26 @@ TOOLS = {t.name: t for t in [
          "template is false) one step at a time; pauses before layer 0 of the first pass. The user watches it on the map.",
          obj(["messages"], messages={"type": "array", "items": {"type": "object"}}, tokens=INT, template={"type": "boolean"}), start_answer),
     Tool("step", "Run the answer on to the next stop: 'op' (heads computed, after attention, neurons computed, after the "
-         "layer), 'sublayer', 'layer', 'token' (one whole pass) or 'answer' (to the end). Edits made while paused act "
-         "on what runs next.", obj(until={"enum": ["op", "sublayer", "layer", "token", "answer"]}), step),
+         "layer), 'sublayer', 'layer', 'token' (one whole pass) or 'answer' (to the end); or with `to` "
+         "({index, kind}: a layer's running index and a stop kind) to that point of the current pass. Edits made "
+         "while paused act on what runs next.",
+         obj(until={"enum": ["op", "sublayer", "layer", "token", "answer"]},
+             to={"type": "object", "properties": {"index": INT, "kind": {"enum": ["heads", "attention", "neurons", "layer"]}}}), step),
     Tool("poke", "While paused at heads or neurons, scale or set some of them for this pass only (units are head or "
          "neuron indices).", obj(["units", "op", "value"], units=INTS, op={"enum": ["scale", "set"]}, value=NUM), poke),
+    Tool("lookup_concept", "The MLP neurons and attention heads most tied to a token or word: by what their output can "
+         "write towards it through the unembedding ('weights'), or by what they wrote towards it over the latest stepped "
+         "answer ('answer'). Signed scores; positive pushes the model to say it.",
+         obj(["text"], text=STR, source={"enum": ["weights", "answer"]}, k=INT), lookup_concept),
+    Tool("compare_pass", "Rerun the latest finished pass of the stepped answer on the model as it is now (after any "
+         "edits since) and compare it with the record: the output before and after, KL(before||after), how much the "
+         "stream changed after each layer, the first layer that changed, and the neurons and heads that changed most.",
+         obj(), compare_pass),
+    Tool("attention_pattern", "For the latest tokens of the conversation, which earlier tokens one attention head reads "
+         "most, as the model is now.", obj(["layer", "head"], layer=INT, head=INT, k=INT), attention_pattern),
+    Tool("word_lens", "The chance of a word read off the stream after the embedding and after each layer, for every "
+         "pass of the stepped answer: where in depth and in the answer the model comes to say it.",
+         obj(["text"], text=STR), lens_of_word),
     Tool("export", "Save the edited model as a transformers folder under ~/loupe-exports.", obj(name=STR), export),
     Tool("search_models", "Search the Hugging Face hub for text-generation models.", obj(query=STR, limit=INT), search_models),
     Tool("open_model", "Open another model by hub id or local folder; drops all edits.", obj(["model"], model=STR), open_model),
@@ -346,7 +393,34 @@ calls in one request, in order, stopping at the first error:
 """
 
 
+# The tools that change the model; a session file keeps their calls, and opening it replays them.
+EDITING = {"edit_weights", "edit_neurons", "edit_heads", "skip_layers", "set_layer_order", "merge_kv_heads", "undo"}
+
+
 def call(ctx: Context, name: str, args: dict) -> Any:
     if name not in TOOLS:
         raise ValueError(f"no tool {name}")
-    return TOOLS[name].run(ctx, **args)
+    out = TOOLS[name].run(ctx, **args)
+    if name in EDITING:
+        ctx.session.log.append({"tool": name, "args": args})
+    return out
+
+
+def save_session(ctx: Context) -> dict:
+    """What a session file holds besides the conversation, which the page adds: the model and its edits."""
+    s = ctx.session
+    return {"loupe": 1, "model": s.ref, "revision": s.source.revision, "edits": list(s.log)}  # a copy: later calls append
+
+
+def open_session(ctx: Context, saved: dict) -> dict:
+    """Open a session file's model (if another is open) with no edits, then replay its edits."""
+    if saved.get("loupe") != 1 or not isinstance(saved.get("edits"), list):
+        raise ValueError("not a Loupe session file")
+    if saved["model"] != ctx.session.ref:
+        ctx.open_model(saved["model"])
+    elif ctx.session.live.edits:
+        call(ctx, "undo", {"steps": len(ctx.session.live.edits)})
+    ctx.session.log = []
+    for c in saved["edits"]:
+        call(ctx, c["tool"], c["args"])
+    return save_session(ctx)

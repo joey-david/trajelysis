@@ -40,6 +40,9 @@ GRAINS = {
     "answer": {"done"},
 }
 MAX_CONTEXT = 2048
+RANK = {"heads": 0, "attention": 1, "neurons": 2, "layer": 3}  # order of the stops within a layer
+READS = ("q", "k", "v", "qkv", "o", "gate", "up", "gate_up", "down")  # projections whose input flow is drawn
+FLOW_BINS = 128  # a flow map is at most this many cells on a side
 
 
 class Stopped(Exception):
@@ -58,6 +61,9 @@ class Stepper:
         self.event: dict | None = None
         self.error: str | None = None
         self.held: torch.Tensor | None = None  # what the paused pass is about to use (heads or neurons)
+        self.history: list[dict] = []  # what each finished pass did (see _run), for diffs, lenses and lookups
+        self.ids = torch.zeros(0, dtype=torch.long)  # the conversation so far, as tokens
+        self.target: tuple[int, int] | None = None  # step on to this (layer index, stop rank) of the pass
 
     # ---------- control, from request threads ----------
 
@@ -76,6 +82,7 @@ class Stepper:
         self.ids = ids[0, -MAX_CONTEXT:]
         self.prompt, self.max_new, self.template = len(self.ids), tokens, template
         self.passes = 0
+        self.history = []
         self.record: dict = {}
         self.stop = self.go = self.paused = False
         self.event, self.error = None, None
@@ -84,7 +91,8 @@ class Stepper:
         self.thread.start()
         return self._wait()
 
-    def step(self, until: str = "op") -> dict:
+    def step(self, until: str = "op", to: dict | None = None) -> dict:
+        """Run to the next stop of a kind, or with `to` ({index, kind}), to that point of the current pass."""
         if until not in GRAINS:
             raise ValueError(f"until must be one of {list(GRAINS)}")
         if not self.thread:
@@ -93,7 +101,8 @@ class Stepper:
             return self.state()
         with self.cond:
             if self.paused:
-                self.until, self.go, self.paused = until, True, False
+                self.target = (to["index"], RANK.get(to["kind"], 3)) if to else None
+                self.until, self.go, self.paused = ("op" if to else until), True, False
                 self.cond.notify_all()
         return self._wait()
 
@@ -136,10 +145,33 @@ class Stepper:
         r = self.record
         return {
             "event": self.event, "pass": self.passes, "prompt": self.prompt, "template": self.template,
-            "tokens": [[tok.decode([int(t)]), int(t) in special] for t in self.ids],
+            "tokens": [[tok.decode([int(t)]), int(t) in special, int(t)] for t in self.ids],
             "record": {"order": r["order"], "lens": r["lens"], "token": r.get("token"), "curve": r.get("curve"),
-                       **{k: {i: pack(v) for i, v in r[k].items()} for k in ("heads", "attn", "neurons")}} if r else None,
+                       **{k: {i: pack(v) for i, v in r[k].items()} for k in ("heads", "attn", "neurons")},
+                       "resid": {i: {k: pack(v) for k, v in d.items()} for i, d in r["resid"].items()}} if r else None,
         }
+
+    def flow(self, index: int) -> dict:
+        """How much each part of each matrix of layer `index` (running order) carried in this pass: |W * x|, the
+        size of every weight times the input it met, summed over cells of at most FLOW_BINS on a side, as uint8
+        (square-root scaled, 255 at the 99th percentile). Laid out [out, in]."""
+        inputs = self.record.get("inputs", {}).get(index) if self.record else None
+        if not inputs:
+            return {}
+        live, out = self.live, {}
+        with live.lock, torch.no_grad():
+            layer = live.layers[self.record["order"][index]]
+            for role, x in inputs.items():
+                w = live.linear(layer[role]).float()
+                m = (w * x.float().to(w.device)[None]).abs()
+                bo, bi = min(FLOW_BINS, m.shape[0]), min(FLOW_BINS, m.shape[1])
+                po, pi = -m.shape[0] % bo, -m.shape[1] % bi  # pad so the bins divide evenly
+                m = torch.nn.functional.pad(m, (0, pi, 0, po))
+                m = m.view(bo, m.shape[0] // bo, bi, m.shape[1] // bi).sum((1, 3))
+                top = torch.quantile(m.flatten()[:: max(1, m.numel() // 4096)], 0.99).clamp(min=1e-12)
+                cells = (255 * (m / top).clamp(max=1).sqrt()).to(torch.uint8).cpu().numpy()
+                out[role] = {"path": layer[role], "shape": [bo, bi], "data": base64.b64encode(cells.tobytes()).decode()}
+        return out
 
     # ---------- the worker ----------
 
@@ -148,6 +180,9 @@ class Stepper:
         self.event = {"kind": kind, "index": index, "layer": self.record["order"][index] if 0 <= index < len(self.record["order"]) else None}
         if kind not in GRAINS[self.until]:
             return
+        if self.target and kind not in ("token", "done") and (index, RANK.get(kind, 3)) < self.target:
+            return
+        self.target = None
         live = self.live
         live.lock.release()
         try:
@@ -172,7 +207,7 @@ class Stepper:
         logits = unembed(norm(h.to(unembed.weight.dtype)))
         p = torch.softmax(logits.float(), -1)
         best = p.topk(top)
-        return {"top": [[live.tokenizer.decode([int(j)]), float(v)] for v, j in zip(best.values, best.indices)]}
+        return {"top": [[live.tokenizer.decode([int(j)]), float(v), int(j)] for v, j in zip(best.values, best.indices)]}
 
     def _note(self, kind: str, index: int, x: torch.Tensor) -> None:
         """Keep the last position's head sizes or neuron outputs for the page."""
@@ -191,17 +226,23 @@ class Stepper:
         def mine(f):
             return lambda *a: f(*a) if threading.current_thread() is me else None
 
+        def resid(index, part, h):
+            self.record["resid"].setdefault(index, {})[part] = h.cpu().numpy()
+
         def block_in(m, args, kwargs):
             norm_in.clear()
             index = self.record["at"] = self.record["at"] + 1
+            h = last(args[0] if args else kwargs["hidden_states"])
+            resid(index, "in", h)
             if index == 0:
-                h = last(args[0] if args else kwargs["hidden_states"])
                 self.record["lens"].append({"kind": "embedding", "index": -1, **self._lens(h)})
                 self._pause("embedding", -1)
 
         def block_out(m, args, output):
             index = self.record["at"]
-            self.record["lens"].append({"kind": "layer", "index": index, **self._lens(last(output[0] if isinstance(output, tuple) else output))})
+            h = last(output[0] if isinstance(output, tuple) else output)
+            resid(index, "out", h)
+            self.record["lens"].append({"kind": "layer", "index": index, **self._lens(h)})
             self._pause("layer", index)
 
         def at_o(m, args):
@@ -220,6 +261,8 @@ class Stepper:
         def mlp_in(m, args):
             index = self.record["at"]
             mid = norm_in.get(id(args[0]))  # the MLP reads a norm of the stream; that norm's input is the stream
+            if mid is not None:
+                resid(index, "mid", last(mid))
             self.record["lens"].append({"kind": "attention", "index": index, **self._lens(last(mid) if mid is not None else None)})
             self._pause("attention", index)
 
@@ -232,8 +275,16 @@ class Stepper:
             finally:
                 self.held = None
 
+        def reads(role):
+            def hook(m, args):  # the input each projection met, kept (a view, so pokes show) for its flow map
+                self.record["inputs"].setdefault(self.record["at"], {})[role] = args[0][0, -1]
+            return hook
+
         for i, layer in enumerate(live.layers):
             block = live.blocks[i]
+            for role in READS:
+                if role in layer:
+                    hooks.append(live.module(layer[role]).register_forward_pre_hook(mine(reads(role))))
             hooks.append(block.register_forward_pre_hook(mine(block_in), with_kwargs=True))
             hooks.append(block.register_forward_hook(mine(block_out)))
             for child in block.children():
@@ -266,7 +317,8 @@ class Stepper:
                     live.pending = None
                 live.mid_pass = True
                 self.passes += 1
-                self.record = {"order": list(live.order), "at": -1, "lens": [], "points": [], "heads": {}, "attn": {}, "neurons": {}}
+                self.record = {"order": list(live.order), "at": -1, "lens": [], "points": [], "heads": {}, "attn": {}, "neurons": {},
+                               "resid": {}, "inputs": {}}
                 if live.order == list(range(len(live.order))) and (cache is not None or cached == 0):
                     # The new tokens only, attending to the cache of the ones before.
                     if cache is None:
@@ -290,6 +342,18 @@ class Stepper:
                     sure = iter(torch.softmax(unembed(norm(torch.stack(known).to(unembed.weight.dtype))).float(), -1)[:, chosen].tolist())
                     self.record["curve"] = [next(sure) if p is not None else None for p in points]
                 self.record["token"] = live.tokenizer.decode([chosen])
+                # What this pass did, kept for comparing it after edits, word lenses and concept lookups: the input
+                # length and choice, the output distribution, each layer's neurons, head inputs and output stream
+                # at the last position, and the stream at every lens point.
+                kept = [(l["kind"], l["index"]) for l, h in zip(self.record["lens"], points) if h is not None]
+                self.history.append({
+                    "length": len(self.ids) - 1, "chosen": chosen, "order": self.record["order"],
+                    "logprobs": torch.log_softmax(logits, -1).half().cpu(),
+                    "neurons": dict(self.record["neurons"]),
+                    "z": {i: x["o"].float().cpu().numpy() for i, x in self.record["inputs"].items() if "o" in x},
+                    "out": {i: r["out"] for i, r in self.record["resid"].items() if "out" in r},
+                    "points": torch.stack(known).half().cpu() if known else None, "kinds": kept,
+                })
                 self.record["points"] = []
                 self._pause("token", len(self.record["order"]))
                 if chosen in stops:
