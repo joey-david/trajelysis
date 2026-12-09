@@ -62,8 +62,9 @@ const fragmentShader = /* glsl */ `
 // thousands still shows when they share a pixel.
 const heatShader = /* glsl */ `
   uniform sampler2D heat;
-  uniform sampler2D prev;  // what this matrix showed before the latest step, faded out over mixT
-  uniform float mixT;
+  uniform sampler2D prev;  // what this matrix showed before the latest step
+  uniform float mixT;      // how far the new picture has swept across, from the side the signal comes in
+  uniform vec2 sweep;      // that side: (1, 0) from the left, (0, 1) from the top
   uniform sampler2D ramp;
   uniform vec4 uvRect;
   uniform float transposed;
@@ -73,9 +74,12 @@ const heatShader = /* glsl */ `
     vec2 d = vec2(vUv.x, 1.0 - vUv.y);
     vec2 cr = transposed > 0.5 ? d.yx : d;
     vec2 uv = vec2(mix(uvRect.x, uvRect.z, cr.x), mix(uvRect.y, uvRect.w, cr.y));
-    float t = mix(texture2D(prev, uv).r, texture2D(heat, uv).r, mixT);
+    // A front crosses the matrix as it computes: behind it the new picture, ahead the old, at it a bright edge.
+    float s = dot(d, sweep) / (sweep.x + sweep.y), edge = mixT * 1.25 - 0.1;
+    float now = texture2D(heat, uv).r, k = clamp((edge - s) / 0.1, 0.0, 1.0);
+    float t = mix(texture2D(prev, uv).r, now, k) + 0.5 * now * exp(-pow((s - edge) / 0.05, 2.0)) * (1.0 - mixT);
     if (t < 0.01) discard;
-    gl_FragColor = vec4(texture2D(ramp, vec2(t, 0.5)).rgb, alpha * (0.3 + 0.7 * t));
+    gl_FragColor = vec4(texture2D(ramp, vec2(min(t, 1.0), 0.5)).rgb, alpha * min(1.0, 0.3 + 0.7 * t));
   }`;
 
 /** A texture of a heat map whose mipmap levels each blend the maximum and the mean of the level below: one
@@ -104,7 +108,8 @@ function heatTexture(m: HeatMap): THREE.DataTexture {
   return t;
 }
 
-const FADE = 300; // ms for activity to change from one step to the next
+const FADE = 450; // ms for activity to sweep from one step's picture to the next
+const SWEEP_DOWN = new Set(["o", "down"]);
 
 function rampTexture(): THREE.DataTexture {
   const data = new Uint8Array(256 * 4);
@@ -292,7 +297,7 @@ export class MapScene {
             const material = new THREE.ShaderMaterial({
               vertexShader, fragmentShader: heatShader, side: THREE.DoubleSide, transparent: true, depthWrite: false,
               polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
-              uniforms: { heat: { value: null }, prev: { value: null }, mixT: { value: 1 }, ramp: { value: this.ramp }, uvRect: { value: new THREE.Vector4() }, transposed: { value: 0 }, alpha: { value: 1 } },
+              uniforms: { heat: { value: null }, prev: { value: null }, mixT: { value: 1 }, sweep: { value: new THREE.Vector2(1, 0) }, ramp: { value: this.ramp }, uvRect: { value: new THREE.Vector4() }, transposed: { value: 0 }, alpha: { value: 1 } },
             });
             const mesh = new THREE.Mesh(this.geometry, material);
             mesh.frustumCulled = false;
@@ -308,6 +313,7 @@ export class MapScene {
           u.heat.value = tex!.texture;
           u.prev.value = tex!.prev ?? this.blank;
           u.mixT.value = k;
+          u.sweep.value.set(...(SWEEP_DOWN.has(p.node.role ?? "") ? [0, 1] as const : [1, 0] as const)); // o and down are fed from above
           u.uvRect.value.set(0, piece.r0 / p.rows, 1, piece.r1 / p.rows);
           u.transposed.value = p.transpose ? 1 : 0;
           u.alpha.value = m.alpha;

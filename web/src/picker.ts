@@ -1,6 +1,7 @@
 // The model picker: search the Hugging Face hub for text-generation models and open one in place of the current.
 
 import { tool } from "./api";
+import { Glass } from "./glass";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const escape = (s: string) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
@@ -13,22 +14,24 @@ export class Picker {
   private input = $<HTMLInputElement>("#picker input");
   private list = $("#picker ul");
   private query = 0;
+  private glass = new Glass(this.box, () => $("#model")); // grows out of the model's name
 
   constructor() {
     $("#model").addEventListener("click", () => this.toggle(true));
     this.input.addEventListener("input", () => this.search());
     this.input.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") this.toggle(false);
       if (e.key === "Enter") this.open(this.input.value.trim());
       e.stopPropagation();
-    });
-    addEventListener("pointerdown", (e) => {
-      if (!this.box.hidden && !this.box.contains(e.target as Node) && !$("#model").contains(e.target as Node)) this.toggle(false);
     });
   }
 
   toggle(on: boolean): void {
-    this.box.hidden = !on;
+    if (on) { // over the top bar, from its left edge, so it grows out of the model's name in place
+      const bar = $("#top").getBoundingClientRect();
+      this.box.style.left = `${bar.left}px`;
+      this.box.style.width = `${Math.max(bar.width, 440)}px`;
+    }
+    this.glass.show(on);
     if (on) { this.input.focus(); this.input.select(); this.search(); }
   }
 

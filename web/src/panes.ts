@@ -125,20 +125,17 @@ export class AttentionPane extends GridPane {
 
 interface Lens { tokens: string[]; rows: string[]; columns: { reads: string; made: string }[]; p: (number | null)[][] }
 
+/** The word lens, in the Word tab under the lookup: it shares the tab's word box. */
 export class LensPane extends GridPane {
-  private input = $<HTMLInputElement>("#lens-word");
+  private input = $<HTMLInputElement>("#word");
   private data: Lens | null = null;
   private stamp = ""; // the answer's pass and length: it moved on, so the lens is fetched again
   private shown = ""; // what was fetched last: word and stamp
 
   constructor() {
-    super($("#lens-pane"), $<HTMLCanvasElement>("#lens-grid"));
-    $("#lens-form").addEventListener("submit", (e) => { e.preventDefault(); this.fetch(); });
-    this.input.addEventListener("keydown", (e) => e.stopPropagation());
+    super($("#word-pane"), $<HTMLCanvasElement>("#lens-grid"));
+    $("#word-form").addEventListener("submit", () => this.fetch());
   }
-
-  /** A word to look at, e.g. from the lookup box, if none is set. */
-  suggest(word: string): void { if (!this.input.value) this.input.value = word; }
 
   refresh(answer: Answer | null): void {
     this.stamp = answer ? `${answer.pass}:${answer.tokens.length}` : "";
@@ -151,8 +148,8 @@ export class LensPane extends GridPane {
     this.shown = key;
     const r = await fetch(`/api/wordlens?text=${encodeURIComponent(word)}`);
     if (this.shown !== key) return;
-    if (!r.ok) { this.data = null; this.canvas.getContext("2d")!.clearRect(0, 0, this.canvas.width, this.canvas.height); return; }
-    this.data = await r.json();
+    this.canvas.hidden = !r.ok;
+    this.data = r.ok ? await r.json() : null;
     this.draw();
   }
 

@@ -171,16 +171,17 @@ export class Space {
     this.morph = { from, to, up: true, start: performance.now() };
   }
 
-  to2D(): void {
+  /** Lay the tower flat; `onto` is a map rectangle to land framing (else where the camera looks, or the whole map). */
+  to2D(onto?: Rect): void {
     if (this.mode !== "3d") return;
     this.tween = null;
     this.controls.enabled = false;
     const c = this.camera.position.clone().sub(this.controls.target), dist = c.length();
     const from: Pose = { ...this.mapPoint(this.controls.target), dist, az: Math.atan2(c.x, c.z), el: Math.asin(c.y / dist) };
     let to: Pose = { ...from, az: 0, el: 0 };
-    if (dist > 0.7 * this.towerDist()) {
-      const b = this.layout.bounds;
-      to = { x: b.x + b.w / 2, y: b.y + b.h / 2, g: -1, dist: this.focal / this.view.fitScale(b, 0.04), az: 0, el: 0 };
+    if (onto || dist > 0.7 * this.towerDist()) {
+      const b = onto ?? this.layout.bounds;
+      to = { x: b.x + b.w / 2, y: b.y + b.h / 2, g: -1, dist: this.focal / this.view.fitScale(b, onto ? 0.08 : 0.04), az: 0, el: 0 };
     }
     this.morph = { from, to, up: false, start: performance.now() };
   }

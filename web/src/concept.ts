@@ -1,12 +1,14 @@
-// The lookup box: type a word and see the MLP neurons and attention heads tied to it, either by what their output
-// can write towards it (from the weights) or by what they wrote towards it over the latest answer. The scores
-// light the map while the box is open; clicking a unit flies to it.
+// The Word tab's lookup: type a word and see the MLP neurons and attention heads tied to it, either by what their
+// output can write towards it (from the weights) or by what they wrote towards it over the latest answer. The
+// scores light the map while the tab is the one chosen; clicking a unit flies to it.
 
 import { Activity, type Packed, heatCss, unpack } from "./activity";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const escape = (s: string) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
 const shown = (t: string) => JSON.stringify(t).slice(1, -1);
+
+const NOTE = "The neurons and heads whose output pushes the model to say the word light up on the map; click one to go to it.";
 
 interface Unit { layer: number; neuron?: number; head?: number; score: number }
 interface Found {
@@ -15,24 +17,21 @@ interface Found {
 }
 
 export class Concept {
-  private box = $("#concept");
-  private input = $<HTMLInputElement>("#concept input");
+  private input = $<HTMLInputElement>("#word");
   private source = "weights";
   private found: Found | null = null;
   private asked = 0;
   readonly activity = new Activity();
   text = ""; // the word whose units are lit
+  active = false; // the Word tab is the one chosen
   /** Called when what the box lights changes (null: nothing), and when a unit is picked. */
   onChange: (activity: Activity | null) => void = () => {};
   onPick: (layer: number, role: "down" | "o", index: number) => void = () => {};
 
   constructor() {
-    $("#concept-open").addEventListener("click", () => this.show(this.box.hidden));
-    $("#concept form").addEventListener("submit", (e) => { e.preventDefault(); this.ask(); });
-    this.input.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") this.show(false);
-      e.stopPropagation(); // typing is not a map shortcut
-    });
+    $("#word-form").addEventListener("submit", (e) => { e.preventDefault(); this.ask(); });
+    this.input.addEventListener("keydown", (e) => e.stopPropagation()); // typing is not a map shortcut
+    this.input.addEventListener("input", () => { if (!this.input.value) this.clear(); });
     const buttons = document.querySelectorAll<HTMLButtonElement>("#concept-source button");
     buttons.forEach((b) => b.addEventListener("click", () => {
       buttons.forEach((x) => x.classList.toggle("on", x === b));
@@ -45,17 +44,19 @@ export class Concept {
     });
   }
 
-  get lit(): Activity | null { return !this.box.hidden && this.found ? this.activity : null; }
+  get lit(): Activity | null { return this.active && this.found ? this.activity : null; }
 
-  show(on: boolean): void {
-    this.box.hidden = !on;
-    $("#concept-open").classList.toggle("on", on);
-    if (on) { this.input.focus(); this.input.select(); }
-    this.onChange(this.lit);
+  /** No word: nothing listed or lit. */
+  private clear(): void {
+    this.found = null;
+    this.text = "";
+    $(".concept-lists").innerHTML = "";
+    this.note(NOTE);
+    this.onChange(null);
   }
 
   private note(text: string, error = false): void {
-    const p = $("#concept .note");
+    const p = $("#word-note");
     p.textContent = text;
     p.classList.toggle("error", error);
   }

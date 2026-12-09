@@ -4,8 +4,8 @@
 // During a stepped pass it also draws the route through the layers and how much each part wrote to the stream.
 
 import { type Activity, type Step, heatCss } from "./activity";
-import { FIRST_NORMS, type Layout, type Piece, type Placed, pieceSize, regionRect } from "./layout";
-import { layerOf } from "./targets";
+import { type Layout, type Piece, type Placed, pieceSize, regionRect } from "./layout";
+import { type Hop, layerOf, layerParts } from "./targets";
 import type { Tiles } from "./tiles";
 import type { Space } from "./space";
 import type { Rect, View } from "./view";
@@ -31,17 +31,19 @@ export function formatValue(v: number): string {
 export class Overlay {
   private ctx: CanvasRenderingContext2D;
   private dpr = 1;
-  selected: { rect: Rect; g: number } | null = null; // what a search or click found
+  selected: { rect: Rect; g: number } | null = null; // a unit picked in the word lookup
+  hover: { rect: Rect; g: number } | null = null; // what the pointer points at
+  target: { rect: Rect; g: number } | null = null; // what the editor acts on
   marks: { rect: Rect; g: number }[] = []; // skipped layers, edited neurons and heads
   veil: { rect: Rect; g: number }[] = []; // a stepped pass: the parts not yet run, darkened
   current: { rect: Rect; g: number } | null = null; // and the part running now
   route: { order: number[]; step: Step; activity: Activity } | null = null; // the pass's way through the layers
   rows: { tensor: string; row: number; text: string; t: number }[] = []; // embedding or unembedding rows in play
-  pulse: { path: { x: number; y: number; g: number }[]; start: number } | null = null; // the pass travelling on a step
+  pulse: { hops: Hop[]; start: number } | null = null; // the pass travelling on a step
   quiet = false; // the pass's marks hidden while something else (a word looked up) lights the map
 
   /** True while something here moves, so the page keeps drawing. */
-  get animating(): boolean { return !!this.pulse && performance.now() - this.pulse.start < pulseTime(this.pulse.path.length) + 200; }
+  get animating(): boolean { return !!this.pulse && performance.now() - this.pulse.start < hopTime(this.pulse.hops.length) * (this.pulse.hops.length + TAIL) + 50; }
 
   constructor(private canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.ctx = canvas.getContext("2d")!;
@@ -82,15 +84,18 @@ export class Overlay {
       if (q) { polygon(c, q); c.stroke(); }
     }
     c.setLineDash([]);
-    if (this.selected) {
-      const q = corners(space, this.selected.rect, this.selected.g);
-      if (q) {
-        c.strokeStyle = "rgba(255,255,255,0.9)";
-        c.lineWidth = 1.5;
-        polygon(c, q);
-        c.stroke();
-      }
-    }
+    // Outlines: what the word lookup picked, what the editor acts on, and what the pointer points at.
+    const outline = (r: { rect: Rect; g: number } | null, width: number, glow: number) => {
+      const q = r && corners(space, r.rect, r.g);
+      if (!q) return;
+      c.strokeStyle = "rgba(255,255,255,0.95)"; c.lineWidth = width;
+      c.shadowColor = "rgba(255,255,255,0.55)"; c.shadowBlur = glow;
+      polygon(c, q); c.stroke();
+      c.shadowBlur = 0;
+    };
+    outline(this.selected, 1.5, 0);
+    outline(this.target, 2, 10);
+    outline(this.hover, 1.5, 6);
     if (space.mode !== "2d") return;
     for (const p of this.layout.placed) {
       p.pieces.forEach((piece) => {
@@ -211,7 +216,7 @@ export class Overlay {
     c.globalAlpha = 1;
     if (step.index < 0 || step.index >= order.length) return;
     // Inside the current layer: stream -> attention -> stream -> MLP -> stream.
-    const layer = order[step.index], parts = this.parts(layer), w = activity.writes(layer);
+    const layer = order[step.index], parts = layerParts(this.layout, layer), w = activity.writes(layer);
     const hops: [Rect | undefined, Rect | undefined, number, string][] = [
       [parts.inNorm, parts.attention, 0, ""], [parts.attention, parts.midNorm, 1, w ? `+${Math.round(100 * w.attention)}%` : ""],
       [parts.midNorm, parts.mlp, 2, ""], [parts.mlp, parts.block && { ...parts.block, x: parts.block.x + parts.block.w, w: 0 }, 3, w && w.mlp ? `+${Math.round(100 * w.mlp)}%` : ""],
@@ -233,54 +238,75 @@ export class Overlay {
     }
   }
 
-  /** A layer's parts: its frame, attention and MLP frames, and the norms that read the stream before each. */
-  private parts(layer: number): { block?: Rect; attention?: Rect; mlp?: Rect; inNorm?: Rect; midNorm?: Rect } {
-    const out: { block?: Rect; attention?: Rect; mlp?: Rect; inNorm?: Rect; midNorm?: Rect } = {};
-    for (const f of this.layout.frames) {
-      if (layerOf(f.node.path) !== layer) continue;
-      if (f.kind === "block" && /\.\d+$/.test(f.node.path)) out.block = f;
-      else if ((f.kind === "attention" || f.kind === "mlp") && /\.\d+\.[^.]+$/.test(f.node.path)) out[f.kind] = f;
-    }
-    for (const p of this.layout.placed) {
-      if (p.node.kind !== "norm" || layerOf(p.node.path) !== layer || /q_norm|k_norm/.test(p.node.path)) continue;
-      const [x, y, w, h] = regionRect(p, p.pieces[0], 0, p.rows, 0, p.cols), r = { x, y, w, h };
-      if (FIRST_NORMS.has(p.node.path.slice(p.node.path.lastIndexOf(".") + 1))) out.inNorm = r; else out.midNorm ??= r;
-    }
-    return out;
-  }
-
-  /** A bright head travelling along the pass's way from the last stop to this one, with a fading tail. */
+  /** The step's computation, travelling (see Targets.route): each hop one operation, all its heads or neurons at
+   *  once. Every line is a spark on a slight bow from where the signal was to where it goes, as bright and thick
+   *  as its unit fired relative to the strongest, leaving a faint trace; sparks set off a little apart, so many
+   *  read as many, and each flares where it lands. Light adds up where lines share a path. */
   private drawPulse(space: Space): void {
     const p = this.pulse;
-    if (!p || p.path.length < 2) return;
-    const pts = p.path.map((q) => space.project(q.x, q.y, q.g));
-    if (pts.some((q) => !q)) return;
-    const q = pts as [number, number][], len = [0];
-    for (let i = 1; i < q.length; i++) len.push(len[i - 1] + Math.hypot(q[i][0] - q[i - 1][0], q[i][1] - q[i - 1][1]));
-    const total = len.at(-1)!;
-    if (total < 4) return;
-    const k = Math.min(1, (performance.now() - p.start) / pulseTime(q.length)), head = (1 - (1 - k) ** 3) * total; // eases out
-    const fade = 1 - Math.max(0, (performance.now() - p.start - pulseTime(q.length)) / 200);
-    const pointAt = (d: number): [number, number] => {
-      let i = 1;
-      while (i < len.length - 1 && len[i] < d) i++;
-      const t = (d - len[i - 1]) / Math.max(1e-6, len[i] - len[i - 1]);
-      return [q[i - 1][0] + (q[i][0] - q[i - 1][0]) * t, q[i - 1][1] + (q[i][1] - q[i - 1][1]) * t];
-    };
-    const c = this.ctx, tail = Math.min(total, 260);
+    if (!p || !p.hops.length) return;
+    const n = p.hops.length, front = (performance.now() - p.start) / hopTime(n); // in hops
+    const fade = Math.min(1, Math.max(0, n + TAIL - front)); // everything dims out after the last hop
+    const c = this.ctx;
     c.lineCap = "round";
-    for (let s = 0; s < 24; s++) { // the tail, thinning and fading behind the head
-      const d0 = head - (tail * (s + 1)) / 24, d1 = head - (tail * s) / 24;
-      if (d1 <= 0) break;
-      const [x0, y0] = pointAt(Math.max(0, d0)), [x1, y1] = pointAt(d1), w = 1 - s / 24;
-      c.strokeStyle = heatCss(0.6 + 0.4 * w, 0.9 * w * fade);
-      c.lineWidth = 1 + 4 * w;
-      c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke();
-    }
-    const [hx, hy] = pointAt(head), glow = c.createRadialGradient(hx, hy, 0, hx, hy, 16);
-    glow.addColorStop(0, `rgba(255,255,240,${fade})`); glow.addColorStop(0.35, heatCss(0.9, 0.6 * fade)); glow.addColorStop(1, heatCss(0.6, 0));
-    c.fillStyle = glow;
-    c.beginPath(); c.arc(hx, hy, 16, 0, 2 * Math.PI); c.fill();
+    c.globalCompositeOperation = "lighter";
+    p.hops.forEach((hop, k) => {
+      if (front <= k || front - (k + 1) > TAIL) return; // not reached, or long behind
+      const behind = Math.max(0, front - (k + 1)) / TAIL, life = (1 - behind) * fade; // 1 while running, then fading
+      hop.lines.forEach((line, j) => {
+        const a = space.project(line.a.x, line.a.y, line.a.g), b = space.project(line.b.x, line.b.y, line.b.g);
+        if (!a || !b) return;
+        const w = Math.sqrt(line.w); // activations are heavy-tailed: a square root keeps the many weaker units in sight
+        const r1 = hash(j * 2 + 1), r2 = hash(j * 2 + 2);
+        const go = (front - k - 0.3 * r1) / 0.7; // 0..1 along the line; sparks leave up to 0.3 hop apart
+        if (go <= 0) return;
+        // A slight bow, alternating sides, so lines from one place fan out rather than lie on one another.
+        const dx = b[0] - a[0], dy = b[1] - a[1], bow = (r2 - 0.5) * 0.25;
+        const cx = (a[0] + b[0]) / 2 - dy * bow, cy = (a[1] + b[1]) / 2 + dx * bow;
+        const at = (t: number): [number, number] => {
+          const u = 1 - t;
+          return [u * u * a[0] + 2 * u * t * cx + t * t * b[0], u * u * a[1] + 2 * u * t * cy + t * t * b[1]];
+        };
+        const head = Math.min(1, go);
+        // The trace: the whole way so far, faint.
+        c.strokeStyle = heatCss(0.25 + 0.5 * w, 0.12 * w * life);
+        c.lineWidth = 0.6 + w;
+        c.beginPath(); c.moveTo(a[0], a[1]); c.quadraticCurveTo(a[0] + (cx - a[0]) * head, a[1] + (cy - a[1]) * head, ...at(head)); c.stroke(); // the bow cut at the head
+        // The spark: a short tail brightening to its head, while it travels.
+        if (go < 1.25) {
+          const tail = 0.3, steps = 3;
+          for (let s = 0; s < steps; s++) {
+            const t0 = Math.max(0, head - tail * (1 - s / steps)), t1 = Math.max(0, head - tail * (1 - (s + 1) / steps));
+            if (t1 <= t0) continue;
+            const glow = ((s + 1) / steps) * Math.max(0, 1 - Math.max(0, go - 1) * 4) * life;
+            const [x0, y0] = at(t0), [x1, y1] = at(t1);
+            c.strokeStyle = heatCss(0.45 + 0.55 * w, (0.25 + 0.75 * w) * glow);
+            c.lineWidth = 0.8 + 2.2 * w * ((s + 1) / steps);
+            c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke();
+          }
+        }
+        // The landing: a flare at the cell it reached, swelling and fading.
+        if (go >= 1) {
+          const age = (go - 1) * 0.7; // in hops since it landed
+          const flare = Math.max(0, 1 - age / 0.8) * life;
+          if (flare > 0) {
+            const rad = 0.8 + (1.2 + 3 * w) * Math.min(1, age * 3);
+            c.fillStyle = heatCss(0.85, 0.35 * w * flare);
+            c.beginPath(); c.arc(b[0], b[1], rad, 0, 2 * Math.PI); c.fill();
+          }
+        }
+      });
+    });
+    c.globalCompositeOperation = "source-over";
+  }
+
+  /** How far the pulse has carried the pass: the point of the last hop it has finished, or null once it is over
+   *  (or before its first hop ends, when it is `undefined`). */
+  reached(): Step | null | undefined {
+    const p = this.pulse;
+    if (!p) return null;
+    const done = Math.floor((performance.now() - p.start) / hopTime(p.hops.length));
+    return done >= p.hops.length ? null : done < 1 ? undefined : p.hops[done - 1].step;
   }
 
   /** Rows of the embedding or unembedding in play: the token being read, the candidates for the next. */
@@ -352,8 +378,15 @@ function corners(space: Space, r: Rect, g: number): [number, number][] | null {
   return q.every((p) => p !== null) ? (q as [number, number][]) : null;
 }
 
-/** How long the pulse takes over a path of n points: longer journeys run faster per hop. */
-const pulseTime = (n: number) => Math.min(1100, 260 + 60 * Math.sqrt(n) * 4);
+/** Milliseconds per hop: every operation takes the same time, and a long journey no more than a second and a half. */
+const hopTime = (n: number) => Math.min(240, 1500 / n);
+const TAIL = 1.5; // how many hops the traces last behind the front
+
+/** A fixed pseudo-random number in [0, 1) for an index: each line keeps its own stagger and bow from frame to frame. */
+function hash(i: number): number {
+  const x = Math.sin(i * 12.9898) * 43758.5453;
+  return x - Math.floor(x);
+}
 
 function arrow(c: CanvasRenderingContext2D, a: [number, number], b: [number, number]): void {
   const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);

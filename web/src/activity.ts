@@ -56,6 +56,8 @@ export type Flow = Record<string, { path: string; shape: [number, number]; data:
 export interface HeatMap { key: string; data: Uint8Array; rows: number; cols: number; alpha: number }
 
 const NEURON_ROLES = new Set(["gate", "up", "gate_up", "down"]), HEAD_ROLES = new Set(["q", "o"]);
+/** The sub-step at which each matrix of a layer runs: q, k and v read the stream, o writes it, then the MLP. */
+const RUNS_AT: Record<string, number> = { o: 1, gate: 2, up: 2, gate_up: 2, down: 3 };
 const leaf = (path: string) => path.slice(path.lastIndexOf(".") + 1);
 
 export class Activity {
@@ -64,10 +66,14 @@ export class Activity {
   private resid = new Map<number, { in?: Float32Array; mid?: Float32Array; out?: Float32Array }>();
   private finalOut: Float32Array | null = null;
   private scales: { neurons: Scale; heads: Scale } = { neurons: { lo: 1, hi: 2 }, heads: { lo: 1, hi: 2 } };
-  private flow: { layer: number; maps: Flow } | null = null;
-  private current = -1; // the layer running now, drawn fully; layers already run a little fainter
+  private flow: { layer: number; maps: Flow; id: number } | null = null;
+  private current = -1; // the layer shown running, drawn fully; layers already run a little fainter
   private sub = 3; // and how far into it
-  version = 0; // bumped whenever what is lit changes, so textures are remade
+  private full = { heads: new Map<number, Float32Array>(), neurons: new Map<number, Float32Array>() }; // where the pass stands
+  private source = new Map<Float32Array, string>(); // which run of the pass each array is, so a texture is remade only when it changes
+  private decoded = new WeakMap<Packed, Float32Array>();
+  private scaled: Step | null = null;
+  private ids = 0; // bumped whenever the colour scale or the flow maps change
 
   /** The latest prompt an agent ran: every layer, nothing current. */
   async load(): Promise<boolean> {
@@ -85,6 +91,7 @@ export class Activity {
     this.finalOut = null;
     this.flow = null;
     this.current = -1;
+    this.full = { heads: this.heads, neurons: this.neurons };
     this.rescale();
     return true;
   }
@@ -98,73 +105,137 @@ export class Activity {
     this.finalOut = null;
     this.flow = null;
     this.current = -1;
+    this.full = { heads, neurons };
     this.rescale(floors);
   }
 
-  /** A stepped pass as it stood at `step`: the point it is paused at, or an earlier one looked back at. */
-  setPass(pass: Pass, step: Step): void {
-    const ran = (i: number, sub: number) => i < step.index || (i === step.index && sub <= step.sub);
+  /** A stepped pass as it stood at `step`: the point it is paused at, or an earlier one looked back at. It is
+   *  lit only as far as `shown`, an earlier point the step's pulse has reached, but coloured on the scale of `step`.
+   *  Sub -1 is a layer's stream read before attention. */
+  setPass(pass: Pass, step: Step, shown: Step = step): void {
     const indices = (rec: object) => Object.keys(rec).map(Number).sort((a, b) => a - b);
-    const byLayer = (rec: Record<string, Packed>, sub: number) => {
-      const m = new Map<number, Float32Array>();
-      for (const i of indices(rec)) if (ran(i, sub)) m.set(pass.order[i], unpack(rec[String(i)])); // a repeated layer shows its latest run
-      return m;
+    const decode = (p: Packed, name: string) => {
+      let v = this.decoded.get(p);
+      if (!v) { v = unpack(p); this.decoded.set(p, v); this.source.set(v, `${this.ids}:${name}`); }
+      return v;
     };
-    this.heads = byLayer(pass.heads, 0);
-    this.neurons = byLayer(pass.neurons, 2);
+    const upTo = (s: Step) => {
+      const ran = (i: number, sub: number) => i < s.index || (i === s.index && sub <= s.sub);
+      const byLayer = (rec: Record<string, Packed>, sub: number, name: string) => {
+        const m = new Map<number, Float32Array>();
+        for (const i of indices(rec)) if (ran(i, sub)) m.set(pass.order[i], decode(rec[String(i)], `${name}${i}`)); // a repeated layer shows its latest run
+        return m;
+      };
+      return { ran, heads: byLayer(pass.heads, 0, "h"), neurons: byLayer(pass.neurons, 2, "n") };
+    };
+    if (this.scaled !== step) { // a new stop: colours on its scale, and every texture remade once
+      this.scaled = step;
+      this.ids++;
+      this.source = new Map();
+      this.decoded = new WeakMap();
+      const at = upTo(step);
+      this.full = { heads: at.heads, neurons: at.neurons };
+      this.scales = { neurons: scaleOf([...at.neurons.values()], 0.75), heads: scaleOf([...at.heads.values()], 0.2) };
+    }
+    const lit = upTo(shown), ran = lit.ran;
+    this.heads = lit.heads;
+    this.neurons = lit.neurons;
     this.resid = new Map();
     this.finalOut = null;
     for (const i of indices(pass.resid)) {
-      const r = pass.resid[String(i)], get = (p: Packed | undefined, sub: number) => (p && ran(i, sub) ? unpack(p) : undefined);
-      if (!ran(i, 0)) continue;
-      this.resid.set(pass.order[i], { in: get(r.in, 0), mid: get(r.mid, 1), out: get(r.out, 3) });
-      if (i === pass.order.length - 1 && r.out && ran(i, 3)) this.finalOut = unpack(r.out);
+      const r = pass.resid[String(i)], get = (p: Packed | undefined, sub: number, name: string) => (p && ran(i, sub) ? decode(p, `${name}${i}`) : undefined);
+      if (!ran(i, -1)) continue;
+      this.resid.set(pass.order[i], { in: get(r.in, -1, "in"), mid: get(r.mid, 1, "mid"), out: get(r.out, 3, "out") });
+      if (i === pass.order.length - 1 && r.out && ran(i, 3)) this.finalOut = decode(r.out, `out${i}`);
     }
-    this.current = step.index >= 0 && step.index < pass.order.length ? pass.order[step.index] : -1;
-    this.sub = step.sub;
-    if (this.flow && this.flow.layer !== this.current) this.flow = null;
-    this.rescale();
+    this.current = shown.index >= 0 && shown.index < pass.order.length ? pass.order[shown.index] : -1;
+    this.sub = shown.sub;
+    const layer = step.index >= 0 && step.index < pass.order.length ? pass.order[step.index] : -1;
+    if (this.flow && this.flow.layer !== layer) this.flow = null;
   }
 
+  /** The flow maps of the layer the pass stands in (see `setPass`). */
   setFlow(layer: number, maps: Flow): void {
-    if (layer !== this.current) return; // the pass moved on while it was being computed
-    this.flow = { layer, maps };
-    this.version++;
+    this.flow = { layer, maps, id: ++this.ids };
   }
 
   /** `floors`: the quantiles of neurons and heads where the ramp starts; below them nothing is lit. */
   private rescale([n, h]: [number, number] = [0.75, 0.2]): void {
     // Neurons: most fire a little, so the ramp starts at the 75th percentile; heads are few and mostly busy.
     this.scales = { neurons: scaleOf([...this.neurons.values()], n), heads: scaleOf([...this.heads.values()], h) };
-    this.version++;
+    this.scaled = null;
+    this.ids++;
+    this.source = new Map();
+  }
+
+  /** A texture key for values: the same while they and the scale stay, so a pulse remakes only what it lit. */
+  private keyOf(v: Float32Array, kind: string): string {
+    let k = this.source.get(v);
+    if (!k) { k = `${this.ids}:${this.source.size}`; this.source.set(v, k); }
+    return `${kind}:${k}`;
   }
 
   /** The heat to lay over a matrix or norm strip, or null where nothing ran. */
   map(p: Placed): HeatMap | null {
     const role = p.node.role ?? "", layer = layerOf(p.node.path);
     const alpha = this.current < 0 || layer === this.current ? 1 : 0.6;
-    const early = layer === this.current && this.sub < 2 && NEURON_ROLES.has(role); // the MLP has not run yet
-    const flow = this.flow?.layer === layer && !early ? Object.values(this.flow.maps).find((f) => f.path === p.node.path) : undefined;
-    if (flow) {
-      const [o, i] = flow.shape, raw = Uint8Array.from(atob(flow.data), (c) => c.charCodeAt(0));
-      if (p.node.in_axis !== 0) return { key: `flow:${this.version}`, data: raw, rows: o, cols: i, alpha };
-      const t = new Uint8Array(raw.length); // GPT-2's Conv1D stores [in, out]
-      for (let r = 0; r < o; r++) for (let c = 0; c < i; c++) t[c * o + r] = raw[r * i + c];
-      return { key: `flow:${this.version}`, data: t, rows: i, cols: o, alpha };
-    }
+    if (layer === this.current && this.sub < (RUNS_AT[role] ?? 0)) return null; // this part of the layer has not run yet
+    const flow = layer === this.current && this.flow ? this.flowOf(p) : null;
+    if (flow) return { key: `flow:${this.flow!.id}`, ...flow, alpha };
     const units = NEURON_ROLES.has(role) ? this.neurons.get(layer) : HEAD_ROLES.has(role) ? this.heads.get(layer) : undefined;
     if (units && p.groups) {
-      const scale = NEURON_ROLES.has(role) ? this.scales.neurons : this.scales.heads, n = p.groups.count;
+      const scale = NEURON_ROLES.has(role) ? this.scales.neurons : this.scales.heads, n = p.groups.count, key = this.keyOf(units, "units");
       const data = Uint8Array.from({ length: n }, (_, k) => Math.round(255 * level(units[k % units.length], scale))); // gate_up: gate rows, then up
-      return p.groups.axis === 0 ? { key: `units:${this.version}`, data, rows: n, cols: 1, alpha } : { key: `units:${this.version}`, data, rows: 1, cols: n, alpha };
+      return p.groups.axis === 0 ? { key, data, rows: n, cols: 1, alpha } : { key, data, rows: 1, cols: n, alpha };
     }
     if (p.node.kind === "norm") {
       const v = this.streamAt(p);
       if (!v) return null;
       const s = scaleOf([v], 0.5);
-      return { key: `stream:${this.version}`, data: Uint8Array.from(v, (x) => Math.round(255 * level(x, s))), rows: 1, cols: v.length, alpha };
+      return { key: this.keyOf(v, "stream"), data: Uint8Array.from(v, (x) => Math.round(255 * level(x, s))), rows: 1, cols: v.length, alpha };
     }
     return null;
+  }
+
+  /** A matrix's flow map laid out as the tensor is stored (rows × cols of cells), if its layer's has come. */
+  private flowOf(p: Placed): { data: Uint8Array; rows: number; cols: number } | null {
+    const flow = this.flow?.layer === layerOf(p.node.path) ? Object.values(this.flow.maps).find((f) => f.path === p.node.path) : undefined;
+    if (!flow) return null;
+    const [o, i] = flow.shape, raw = Uint8Array.from(atob(flow.data), (c) => c.charCodeAt(0));
+    if (p.node.in_axis !== 0) return { data: raw, rows: o, cols: i };
+    const t = new Uint8Array(raw.length); // GPT-2's Conv1D stores [in, out]
+    for (let r = 0; r < o; r++) for (let c = 0; c < i; c++) t[c * o + r] = raw[r * i + c];
+    return { data: t, rows: i, cols: o };
+  }
+
+  /** Where in a unit's band of a matrix (a head's rows of q, a neuron's column of down) the most signal went,
+   *  |W x| largest: the `most` entries of the stream it read or wrote most, each with the cell of the band there
+   *  (its middle, in the tensor's rows and columns) and its share of the strongest. Empty before the flow maps come. */
+  peaks(p: Placed, unit: number, most: number): { at: [number, number]; w: number }[] {
+    const f = this.flowOf(p), g = p.groups;
+    if (!f || !g) return [];
+    const along = g.axis === 0 ? f.rows : f.cols, n = g.axis === 0 ? p.rows : p.cols, per = n / along; // weights per cell
+    const lo = Math.floor((unit * g.size) / per), hi = Math.min(along, Math.max(lo + 1, Math.ceil(((unit + 1) * g.size) / per)));
+    // The maps saturate at 255, so single cells tie: places across the band rank by their sum over it.
+    const across = g.axis === 0 ? f.cols : f.rows;
+    const v = (k: number, j: number) => (g.axis === 0 ? f.data[k * f.cols + j] : f.data[j * f.cols + k]);
+    const sums = Array.from({ length: across }, (_, j) => { let s = 0; for (let k = lo; k < hi; k++) s += v(k, j); return s; });
+    const order = Array.from(sums.keys()).sort((a, b) => sums[b] - sums[a]).slice(0, most), top = sums[order[0]] || 1;
+    return order.filter((j) => sums[j] > 0).map((j) => {
+      let kBest = lo;
+      for (let k = lo; k < hi; k++) if (v(k, j) > v(kBest, j)) kBest = k;
+      const at = g.axis === 0 ? [kBest, j] : [j, kBest];
+      return { at: [((at[0] + 0.5) * p.rows) / f.rows, ((at[1] + 0.5) * p.cols) / f.cols], w: sums[j] / top };
+    });
+  }
+
+  /** The largest entry of the stream a norm reads, by its index, or null where none has run. */
+  streamPeak(p: Placed): number | null {
+    const v = this.streamAt(p);
+    if (!v) return null;
+    let best = 0;
+    for (let k = 1; k < v.length; k++) if (Math.abs(v[k]) > Math.abs(v[best])) best = k;
+    return best;
   }
 
   /** The residual stream a norm reads: a layer's input before attention, its middle before the MLP, and the
@@ -187,6 +258,11 @@ export class Activity {
     for (const x of units) if (Math.abs(x) > Math.abs(v)) rank++;
     const neuron = NEURON_ROLES.has(role);
     return { value: v, rank, count: units.length, unit: neuron ? "neuron" : "head", t: level(v, neuron ? this.scales.neurons : this.scales.heads) };
+  }
+
+  /** A layer's heads and neurons where the pass stands, where they have run (lit or not yet). */
+  units(layer: number): { heads?: Float32Array; neurons?: Float32Array } {
+    return { heads: this.full.heads.get(layer), neurons: this.full.neurons.get(layer) };
   }
 
   /** Every layer's neurons, in layer order, for the neuron view. */
