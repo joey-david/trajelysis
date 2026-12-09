@@ -21,6 +21,7 @@ export class View {
   // While zooming at the cursor, the map point under it stays put for the whole animation.
   private anchor: { wx: number; wy: number; px: number; py: number } | null = null;
   private flight: { path: ZoomInterpolator; start: number; duration: number } | null = null;
+  private soft = false; // easing slowly, while following a pass
   width = 1;
   height = 1;
   minScale = 1e-6;
@@ -38,16 +39,18 @@ export class View {
     return Math.min(this.maxScale, (1 - 2 * margin) * Math.min(this.width / r.w, this.height / r.h));
   }
 
-  /** `glide` keeps the zoom nearly level on the way, for short moves such as following a stepped pass. */
+  /** `glide` drifts there softly, for following a stepped pass: each new target turns the drift without stopping it. */
   fit(r: Rect, now = false, margin = 0.08, glide = false): void {
     this.tx = r.x + r.w / 2;
     this.ty = r.y + r.h / 2;
     this.ts = this.fitScale(r, margin);
     this.anchor = null;
     this.flight = null;
+    this.soft = glide && !now;
     if (now) { this.jump(); return; }
-    const path = (glide ? (interpolateZoom as unknown as { rho(r: number): typeof interpolateZoom }).rho(0.4) : interpolateZoom)([this.cx, this.cy, this.width / this.s], [this.tx, this.ty, this.width / this.ts]);
-    this.flight = { path, start: performance.now(), duration: glide ? 520 : Math.min(2200, Math.max(350, path.duration * 0.7)) };
+    if (glide) return;
+    const path = interpolateZoom([this.cx, this.cy, this.width / this.s], [this.tx, this.ty, this.width / this.ts]);
+    this.flight = { path, start: performance.now(), duration: Math.min(2200, Math.max(350, path.duration * 0.7)) };
   }
 
   /** Wheel or drag during a flight take over from where the flight is. */
@@ -72,6 +75,7 @@ export class View {
   /** Zoom by `factor` keeping the map point under the screen point (px, py) still. */
   zoomAt(px: number, py: number, factor: number): void {
     this.land();
+    this.soft = false;
     const [wx, wy] = this.anchor && this.anchor.px === px && this.anchor.py === py
       ? [this.anchor.wx, this.anchor.wy] : this.worldAt(px, py);
     this.anchor = { wx, wy, px, py };
@@ -82,6 +86,7 @@ export class View {
 
   pan(dx: number, dy: number): void {
     this.land();
+    this.soft = false;
     this.anchor = null;
     this.tx -= dx / this.ts; this.ty -= dy / this.ts;
     this.cx -= dx / this.s; this.cy -= dy / this.s;
@@ -99,7 +104,7 @@ export class View {
       this.jump();
       return false;
     }
-    const a = 1 - Math.exp(-dt * 14);
+    const a = 1 - Math.exp(-dt * (this.soft ? 3 : 14));
     const ls = Math.log(this.s), lt = Math.log(this.ts);
     this.s = Math.exp(ls + (lt - ls) * a);
     if (this.anchor) {
@@ -111,7 +116,7 @@ export class View {
       this.cy += (this.ty - this.cy) * a;
     }
     const moving = Math.abs(lt - Math.log(this.s)) > 1e-4 || Math.abs(this.tx - this.cx) * this.s > 0.05 || Math.abs(this.ty - this.cy) * this.s > 0.05;
-    if (!moving) { this.jump(); this.anchor = null; }
+    if (!moving) { this.jump(); this.anchor = null; this.soft = false; }
     return moving;
   }
 

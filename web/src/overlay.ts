@@ -39,11 +39,31 @@ export class Overlay {
   current: { rect: Rect; g: number } | null = null; // and the part running now
   route: { order: number[]; step: Step; activity: Activity } | null = null; // the pass's way through the layers
   rows: { tensor: string; row: number; text: string; t: number }[] = []; // embedding or unembedding rows in play
-  pulse: { hops: Hop[]; start: number } | null = null; // the pass travelling on a step
+  pulse: Pulse | null = null; // the pass travelling on the latest step
+  private ending: Pulse[] = []; // earlier steps' pulses, hurrying to their end
   quiet = false; // the pass's marks hidden while something else (a word looked up) lights the map
 
   /** True while something here moves, so the page keeps drawing. */
-  get animating(): boolean { return !!this.pulse && performance.now() - this.pulse.start < hopTime(this.pulse.hops.length) * (this.pulse.hops.length + TAIL) + 50; }
+  get animating(): boolean { return [this.pulse, ...this.ending].some((p) => p && !over(p)); }
+
+  /** Send a step's pulse; one still running runs on to its end in a fifth of a second, its traces fading as usual. */
+  launch(p: Pulse | null): void {
+    const old = this.pulse, now = performance.now();
+    if (old && p) {
+      const front = (now - old.start) / old.per, left = old.hops.length - front;
+      if (left > 0) { old.per = 200 / Math.max(left, 1e-3) > old.per ? old.per : 200 / left; old.start = now - front * old.per; }
+      this.ending.push(old);
+    }
+    if (!p) this.ending = [];
+    if (this.ending.length > 2) this.ending.splice(0, this.ending.length - 2); // at speed, only the latest few still show
+    // A fast pulse keeps only its strongest lines, the fewer the shorter its hops: at that pace the eye takes in the
+    // sweep, not each spark, and the strongest carry its look.
+    if (p && p.per < FAST) {
+      const keep = Math.max(12, Math.round(p.per / 2));
+      p.hops = p.hops.map((h) => (h.lines.length <= keep ? h : { ...h, lines: [...h.lines].sort((x, y) => y.w - x.w).slice(0, keep) }));
+    }
+    this.pulse = p;
+  }
 
   constructor(private canvas: HTMLCanvasElement, private layout: Layout, private tiles: Tiles) {
     this.ctx = canvas.getContext("2d")!;
@@ -61,38 +81,28 @@ export class Overlay {
     c.clearRect(0, 0, space.width, space.height);
     c.textBaseline = "top";
     c.fillStyle = "rgba(16,18,22,0.72)";
-    for (const v of this.quiet ? [] : this.veil) {
-      const q = corners(space, v.rect, v.g);
-      if (q) { polygon(c, q); c.fill(); }
-    }
+    for (const v of this.quiet ? [] : this.veil) for (const q of this.shapes(space, v)) { polygon(c, q); c.fill(); }
     this.frames(space);
     if (this.route && !this.quiet) this.drawRoute(space, this.route);
-    if (!this.quiet) { this.drawRows(space); this.drawPulse(space); }
-    if (this.current && !this.quiet) {
-      const q = corners(space, this.current.rect, this.current.g);
-      if (q) {
-        c.strokeStyle = "rgba(255,255,255,0.95)"; c.lineWidth = 2; c.shadowColor = "rgba(255,255,255,0.5)"; c.shadowBlur = 12;
-        polygon(c, q); c.stroke();
-        c.shadowBlur = 0;
-      }
+    if (!this.quiet) {
+      this.drawRows(space);
+      this.ending = this.ending.filter((p) => !over(p));
+      for (const p of [...this.ending, this.pulse]) if (p) this.drawPulse(space, p);
     }
+    // Outlines: the part running now, what the word lookup picked, what the editor acts on, what the pointer is on.
+    const outline = (r: { rect: Rect; g: number } | null, width: number, glow: number) => {
+      if (!r) return;
+      c.strokeStyle = "rgba(255,255,255,0.95)"; c.lineWidth = width;
+      c.shadowColor = "rgba(255,255,255,0.55)"; c.shadowBlur = glow;
+      for (const q of this.shapes(space, r)) { polygon(c, q); c.stroke(); }
+      c.shadowBlur = 0;
+    };
+    if (!this.quiet) outline(this.current, 2, 12);
     c.setLineDash([4, 3]);
     c.strokeStyle = "rgba(255,143,61,0.95)";
     c.lineWidth = 1.5;
-    for (const m of this.marks) {
-      const q = corners(space, m.rect, m.g);
-      if (q) { polygon(c, q); c.stroke(); }
-    }
+    for (const m of this.marks) for (const q of this.shapes(space, m)) { polygon(c, q); c.stroke(); }
     c.setLineDash([]);
-    // Outlines: what the word lookup picked, what the editor acts on, and what the pointer points at.
-    const outline = (r: { rect: Rect; g: number } | null, width: number, glow: number) => {
-      const q = r && corners(space, r.rect, r.g);
-      if (!q) return;
-      c.strokeStyle = "rgba(255,255,255,0.95)"; c.lineWidth = width;
-      c.shadowColor = "rgba(255,255,255,0.55)"; c.shadowBlur = glow;
-      polygon(c, q); c.stroke();
-      c.shadowBlur = 0;
-    };
     outline(this.selected, 1.5, 0);
     outline(this.target, 2, 10);
     outline(this.hover, 1.5, 6);
@@ -106,6 +116,18 @@ export class Overlay {
         if (p.groups) this.groups(p, piece, view);
       });
     }
+  }
+
+  /** A part's outline on screen. In the tower a layer, its attention or its MLP spans several cards, each centred
+   *  on its own, so the part is drawn as the outlines of its cards; on the flat map, and for one matrix, as itself. */
+  shapes(space: Space, r: { rect: Rect; g: number }): [number, number][][] {
+    const node = (r.rect as { node?: { path: string } }).node;
+    let parts = [r];
+    if (space.t > 0 && node) {
+      const cards = new Set(this.layout.placed.filter((p) => p.node.path.startsWith(`${node.path}.`) && p.group >= 0).map((p) => p.group));
+      if (cards.size > 1) parts = [...cards].map((g) => ({ rect: this.layout.groups[g], g }));
+    }
+    return parts.map((x) => corners(space, x.rect, x.g)).filter((q): q is [number, number][] => q !== null);
   }
 
   private label(text: string, x: number, y: number, alpha: number, size = 12, weight = 500): void {
@@ -184,37 +206,12 @@ export class Overlay {
     }
   }
 
-  /** The pass's route: from the embedding through the layers in running order to the output, lit as far as it
-   *  has run, each hop as thick as the layer's change to the stream. Inside the layer running now, arrows from the
-   *  stream to attention, attention to the stream, and so on, labelled with how much each part wrote. */
+  /** Inside the layer running now, on the flat map: arrows from the stream to attention, attention to the stream,
+   *  and so on, labelled with how much each part wrote. */
   private drawRoute(space: Space, { order, step, activity }: { order: number[]; step: Step; activity: Activity }): void {
     const c = this.ctx, blocks = new Map<number, { rect: Rect; g: number }>();
     for (const f of this.layout.frames) if (f.kind === "block" && /\.\d+$/.test(f.node.path)) blocks.set(layerOf(f.node.path), { rect: f, g: f.group });
-    const ends = (kind: string) => this.layout.frames.find((f) => f.kind === kind);
-    const first = ends("embedding"), last = ends("lm_head") ?? first;
-    const stops = [first && { rect: first as Rect, g: first.group }, ...order.map((l) => blocks.get(l)), last && { rect: last as Rect, g: last.group }];
-    const centre = (s: { rect: Rect; g: number } | undefined) => s && space.project(s.rect.x + s.rect.w / 2, s.rect.y + s.rect.h / 2, s.g);
-    const pts = stops.map(centre);
-    const ran = step.index + 1 + (step.sub === 3 ? 1 : 0); // hops fully behind the pass
-    c.lineCap = "round";
-    // On the flat map layers wrap into rows, so a route would cross everything: it is drawn in the tower only.
-    c.globalAlpha = space.t;
-    for (let k = 0; space.t > 0.01 && k + 1 < pts.length; k++) {
-      const a = pts[k], b = pts[k + 1];
-      if (!a || !b) continue;
-      const w = k >= 1 && k <= order.length ? activity.writes(order[k - 1]) : null;
-      const size = w ? Math.min(1, (w.attention + w.mlp) / 1.5) : 0.4;
-      const done = k < ran;
-      c.strokeStyle = done ? heatCss(0.35 + 0.65 * size, 0.85) : "rgba(233,237,242,0.18)";
-      c.lineWidth = done ? 1.5 + 4 * size : 1;
-      c.setLineDash(done ? [] : [3, 5]);
-      // A gentle bow, so hops between neighbours read as a path rather than a ruler line.
-      const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, dx = b[0] - a[0], dy = b[1] - a[1];
-      c.beginPath(); c.moveTo(a[0], a[1]); c.quadraticCurveTo(mx - dy * 0.12, my + dx * 0.12, b[0], b[1]); c.stroke();
-    }
-    c.setLineDash([]);
-    c.globalAlpha = 1;
-    if (step.index < 0 || step.index >= order.length) return;
+    if (step.index < 0 || step.index >= order.length || space.t > 0) return; // in the tower a layer's parts are separate cards
     // Inside the current layer: stream -> attention -> stream -> MLP -> stream.
     const layer = order[step.index], parts = layerParts(this.layout, layer), w = activity.writes(layer);
     const hops: [Rect | undefined, Rect | undefined, number, string][] = [
@@ -242,11 +239,10 @@ export class Overlay {
    *  once. Every line is a spark on a slight bow from where the signal was to where it goes, as bright and thick
    *  as its unit fired relative to the strongest, leaving a faint trace; sparks set off a little apart, so many
    *  read as many, and each flares where it lands. Light adds up where lines share a path. */
-  private drawPulse(space: Space): void {
-    const p = this.pulse;
-    if (!p || !p.hops.length) return;
-    const n = p.hops.length, front = (performance.now() - p.start) / hopTime(n); // in hops
-    const fade = Math.min(1, Math.max(0, n + TAIL - front)); // everything dims out after the last hop
+  private drawPulse(space: Space, p: Pulse): void {
+    if (!p.hops.length) return;
+    const n = p.hops.length, front = (performance.now() - p.start) / p.per; // in hops
+    const TAIL = tail(p.per), fade = Math.min(1, Math.max(0, n + TAIL - front)); // everything dims out after the last hop
     const c = this.ctx;
     c.lineCap = "round";
     c.globalCompositeOperation = "lighter";
@@ -274,7 +270,7 @@ export class Overlay {
         c.beginPath(); c.moveTo(a[0], a[1]); c.quadraticCurveTo(a[0] + (cx - a[0]) * head, a[1] + (cy - a[1]) * head, ...at(head)); c.stroke(); // the bow cut at the head
         // The spark: a short tail brightening to its head, while it travels.
         if (go < 1.25) {
-          const tail = 0.3, steps = 3;
+          const tail = 0.3, steps = p.per < FAST ? 1 : 3; // too quick to see the tail's shading
           for (let s = 0; s < steps; s++) {
             const t0 = Math.max(0, head - tail * (1 - s / steps)), t1 = Math.max(0, head - tail * (1 - (s + 1) / steps));
             if (t1 <= t0) continue;
@@ -305,7 +301,7 @@ export class Overlay {
   reached(): Step | null | undefined {
     const p = this.pulse;
     if (!p) return null;
-    const done = Math.floor((performance.now() - p.start) / hopTime(p.hops.length));
+    const done = Math.floor((performance.now() - p.start) / p.per);
     return done >= p.hops.length ? null : done < 1 ? undefined : p.hops[done - 1].step;
   }
 
@@ -379,8 +375,15 @@ function corners(space: Space, r: Rect, g: number): [number, number][] | null {
 }
 
 /** Milliseconds per hop: every operation takes the same time, and a long journey no more than a second and a half. */
-const hopTime = (n: number) => Math.min(240, 1500 / n);
-const TAIL = 1.5; // how many hops the traces last behind the front
+export const hopTime = (n: number) => Math.min(240, 1500 / n);
+/** How many hops the traces last behind the front: a hop and a half, and at least a quarter second. */
+const tail = (per: number) => Math.max(1.5, 250 / per);
+
+const FAST = 120; // ms per hop below which a pulse is drawn lighter
+
+/** The computation of a step, travelling: its hops, when it set off, and milliseconds per hop. */
+export interface Pulse { hops: Hop[]; start: number; per: number }
+const over = (p: Pulse) => performance.now() - p.start > p.per * (p.hops.length + tail(p.per)) + 50;
 
 /** A fixed pseudo-random number in [0, 1) for an index: each line keeps its own stagger and bow from frame to frame. */
 function hash(i: number): number {

@@ -70,14 +70,17 @@ export class Ui {
     prompt.textContent = `Loupe is running at ${location.origin} with ${this.s.model.ref} open, and I'm watching it in my browser. ` +
       `Read ${location.origin}/agent.md with curl and follow it to inspect and edit the model through Loupe's HTTP API. ` +
       `Then tell me you're connected and wait for my request.`;
-    let from = $("#operate");
-    const glass = new Glass(card, () => from, undefined, false);
+    // The card grows out of the button that opened it: beside the tools rail, or over the conversation's menu.
+    let from: HTMLElement = $("#tools");
+    const glass = new Glass(card, () => from, () => true, false);
     document.querySelectorAll<HTMLButtonElement>("[data-operate]").forEach((b) => b.addEventListener("click", () => {
-      from = b.offsetParent ? b : $("#chat-options"); // a menu item folds away with its menu
-      const r = from.getBoundingClientRect(), below = r.top < innerHeight / 2;
-      card.style.right = `${Math.max(12, innerWidth - r.right)}px`;
-      card.style.top = below ? `${r.bottom + 8}px` : "auto";
-      card.style.bottom = below ? "auto" : `${innerHeight - r.top + 8}px`;
+      const inRail = !!b.closest("#tools");
+      from = inRail ? b : $("#chat-options");
+      const r = from.getBoundingClientRect();
+      card.style.left = inRail ? `${$("#tools").getBoundingClientRect().right + 12}px` : "auto";
+      card.style.right = inRail ? "auto" : `${Math.max(12, innerWidth - r.right)}px`;
+      card.style.top = inRail ? "auto" : `${r.top}px`;
+      card.style.bottom = inRail ? `${Math.max(12, innerHeight - r.bottom)}px` : "auto";
       glass.show(!glass.shown);
     }));
     copy.addEventListener("click", async () => {

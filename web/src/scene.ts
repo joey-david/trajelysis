@@ -90,13 +90,16 @@ function heatTexture(m: HeatMap): THREE.DataTexture {
     const a = levels.at(-1)!, w = Math.max(1, a.width >> 1), h = Math.max(1, a.height >> 1);
     const top = new Uint8Array(w * h), sum = new Float32Array(w * h), n = new Float32Array(w * h);
     for (let y = 0; y < a.height; y++) {
-      const ty = Math.min(h - 1, Math.floor((y * h) / a.height));
+      const row = Math.min(h - 1, ((y * h) / a.height) | 0) * w;
       for (let x = 0; x < a.width; x++) {
-        const o = ty * w + Math.min(w - 1, Math.floor((x * w) / a.width)), v = a.data[y * a.width + x];
-        top[o] = Math.max(top[o], v); sum[o] += v; n[o]++;
+        const o = row + Math.min(w - 1, ((x * w) / a.width) | 0), v = a.data[y * a.width + x];
+        if (v > top[o]) top[o] = v;
+        sum[o] += v; n[o]++;
       }
     }
-    levels.push({ data: Uint8Array.from(top, (t, o) => Math.round(0.5 * t + (0.5 * sum[o]) / n[o])), width: w, height: h });
+    const data = new Uint8Array(w * h);
+    for (let o = 0; o < data.length; o++) data[o] = Math.round(0.5 * top[o] + (0.5 * sum[o]) / n[o]);
+    levels.push({ data, width: w, height: h });
   }
   const t = new THREE.DataTexture(m.data, m.cols, m.rows, THREE.RedFormat, THREE.UnsignedByteType);
   t.mipmaps = levels as unknown as THREE.DataTexture["mipmaps"];
@@ -275,11 +278,15 @@ export class MapScene {
     const a = this.activity;
     this.animating = false;
     if (a) {
+      // A new stop remakes many textures; a few dozen a frame keeps frames short, the rest follow on the next ones.
+      let made = 0;
       for (const p of this.layout.placed) {
         const m = a.map(p);
         if (!m) continue;
         let tex = this.textures.get(p.tensor);
-        if (tex?.key !== m.key) {
+        if (tex?.key !== m.key && tex && made >= 48) this.animating = true; // its turn comes next frame
+        else if (tex?.key !== m.key) {
+          made++;
           tex?.prev?.dispose();
           tex = { key: m.key, texture: heatTexture(m), prev: tex?.texture ?? null, born: performance.now(), frame: 0 };
           this.textures.set(p.tensor, tex);

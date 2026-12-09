@@ -19,7 +19,7 @@ import numpy as np
 from huggingface_hub import HfApi
 
 from loupe.concept import lookup
-from loupe.probes import attention_grid, pass_diff, word_lens
+from loupe.probes import attention_grid, attribution, head_ablation, logit_lens, pass_diff, word_lens
 from loupe.session import Session
 
 EXPORTS = Path.home() / "loupe-exports"
@@ -208,9 +208,7 @@ def lookup_concept(ctx: Context, text: str, source: str = "weights", k: int = 20
 
 def compare_pass(ctx: Context) -> dict:
     s = ctx.session
-    out = pass_diff(s.live, s.stepper.ids, s.stepper.history)
-    out.pop("map")  # for the page only
-    return out
+    return pass_diff(s.live, s.stepper.ids, s.stepper.history)
 
 
 def attention_pattern(ctx: Context, layer: int, head: int, k: int = 5) -> dict:
@@ -226,6 +224,23 @@ def attention_pattern(ctx: Context, layer: int, head: int, k: int = 5) -> dict:
 def lens_of_word(ctx: Context, text: str) -> dict:
     s = ctx.session
     return word_lens(s.live, s.stepper.ids, s.stepper.history, text)
+
+
+def lens_of_answer(ctx: Context) -> dict:
+    s = ctx.session
+    return logit_lens(s.live, s.stepper.ids, s.stepper.history)
+
+
+def attribute(ctx: Context, k: int = 12) -> dict:
+    s = ctx.session
+    out = attribution(s.live, s.stepper.ids, s.stepper.history, k)
+    out.pop("map")  # for the page only
+    return out
+
+
+def ablate_heads(ctx: Context, k: int = 12) -> dict:
+    s = ctx.session
+    return head_ablation(s.live, s.stepper.ids, s.stepper.history, k)
 
 
 def export(ctx: Context, name: str = "") -> dict:
@@ -331,6 +346,15 @@ TOOLS = {t.name: t for t in [
     Tool("word_lens", "The chance of a word read off the stream after the embedding and after each layer, for every "
          "pass of the stepped answer: where in depth and in the answer the model comes to say it.",
          obj(["text"], text=STR), lens_of_word),
+    Tool("logit_lens", "Every layer of every pass of the stepped answer read through the final norm and unembedding: "
+         "the top guess and its chance, and the chance of the token the pass finally chose. Rows: embedding, then layers.",
+         obj(), lens_of_answer),
+    Tool("attribution", "Direct logit attribution for the latest pass: how much the embedding, each layer's attention "
+         "and MLP, and the top heads and neurons added to the logit margin of the chosen token over the runner-up "
+         "(final norm scale frozen).", obj(k=INT), attribute),
+    Tool("head_ablation", "Zero-ablate each attention head in turn and rerun the latest pass: how much the logit margin "
+         "of the chosen token over the runner-up falls without it (positive: the head helped). A grid layers x heads "
+         "and the top heads.", obj(k=INT), ablate_heads),
     Tool("export", "Save the edited model as a transformers folder under ~/loupe-exports.", obj(name=STR), export),
     Tool("search_models", "Search the Hugging Face hub for text-generation models.", obj(query=STR, limit=INT), search_models),
     Tool("open_model", "Open another model by hub id or local folder; drops all edits.", obj(["model"], model=STR), open_model),

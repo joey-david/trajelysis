@@ -14,12 +14,19 @@
   --warm: rgb(255, 143, 61);
   --cool: rgb(69, 163, 255);
   --heat: linear-gradient(90deg, #420a68, #6a176e, #932667, #bc3754, #dd513a, #f37819, #fca50a, #f6d746, #fcffa4);
-  --sheet: 340px;
+  --sheet: 320px; /* the conversation's width, dragged from its edge */
+  --panel: 372px; /* an open tool's */
   --ui: -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   --ease: cubic-bezier(0.32, 0.72, 0, 1);
   color-scheme: dark;
 }
+
+/* The free space for the map between the tools (rail, or its panel) and the conversation; the top and bottom
+   bars centre themselves in it. */
+body { --left: 72px; --right: 72px; }
+body.tooling { --left: calc(72px + var(--panel)); }
+body.talking { --right: calc(var(--sheet) + 72px); }
 
 html, body {
   margin: 0; height: 100%; overflow: hidden;
@@ -98,14 +105,13 @@ kbd {
 
 /* One bar: the model (it opens the picker), where you are, the view, and the colour key. */
 #top {
-  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 2;
-  max-width: calc(100vw - 24px); box-sizing: border-box; gap: 4px;
+  position: fixed; top: 12px; left: calc((var(--left) + 100vw - var(--right)) / 2); transform: translateX(-50%); z-index: 2;
+  max-width: calc(100vw - var(--left) - var(--right)); box-sizing: border-box; gap: 4px; transition: left 0.45s var(--ease);
 }
 #top > * { flex: none; }
 .model { min-width: 0; flex: 0 1 auto; overflow: hidden; }
 #key-open { width: 40px; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; }
 #key-open .ramp { width: 22px; height: 4px; }
-#key-open.dim .ramp.heat { opacity: 0.3; }
 #key { position: fixed; top: 60px; right: auto; z-index: 6; width: 300px; }
 #key .row { height: 34px; }
 #key .key { color: var(--ink); }
@@ -119,20 +125,27 @@ kbd {
 /* ---------- bottom: stepping bar, actions ---------- */
 
 #bottom {
-  position: fixed; left: 12px; bottom: 12px; right: 12px; z-index: 2;
-  display: flex; align-items: flex-end; gap: 12px; pointer-events: none;
+  position: fixed; left: var(--left); bottom: 12px; right: var(--right); z-index: 2;
+  display: flex; align-items: flex-end; justify-content: center; gap: 12px; pointer-events: none;
+  transition: left 0.45s var(--ease), right 0.45s var(--ease);
 }
 #bottom > * { pointer-events: auto; }
-body.talking #bottom { right: calc(var(--sheet) + 24px); }
+body.resizing #top, body.resizing #bottom { transition: none; }
+body.resizing, body.resizing * { cursor: ew-resize !important; user-select: none; }
+/* Before anything is asked: one button, which gives way to the stepping bar and opens the conversation. */
+#start .btn svg { width: 12px; height: 12px; }
+/* Started, nothing asked yet: a slim bar that says so, no controls. */
+#transport.waiting #t-timeline, #transport.waiting #context-fold, #transport.waiting .controls > :not(.status), #transport.waiting #t-lens { display: none; }
+#transport.waiting { flex: 0 0 auto; padding: 6px 18px; border-radius: 999px; }
+#transport.waiting .controls { justify-content: center; height: 30px; }
+#transport.waiting .status { flex: none; text-align: center; }
+#transport.waiting #t-where { font-weight: 400; color: var(--muted); }
 .key { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .ramp { width: 56px; height: 6px; border-radius: 3px; flex: none; box-shadow: 0 0 0 1px var(--hair); }
 .ramp.weights { background: linear-gradient(90deg, var(--cool), var(--bg) 50%, var(--warm)); }
 .ramp.heat { background: var(--heat); }
 
-#dock { flex: none; margin-left: auto; }
-#transport:not([hidden]) + #dock { margin-left: 0; }
 .lifted { visibility: hidden; } /* a control while the panel it grew into is out */
-#dock.lifted { display: none; }
 
 /* The stepping bar: a strip that slides open at its top when there is something to change, the timeline, the controls. */
 #transport {
@@ -165,7 +178,8 @@ body.talking #bottom { right: calc(var(--sheet) + 24px); }
 #t-lens { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 #t-lens b { color: var(--ink); font: 500 12px var(--mono); }
 
-#context { min-height: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 2px 4px 8px 10px; color: var(--muted); }
+#context { min-height: 0; overflow: hidden; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 2px 4px 8px 10px; color: var(--muted); transition: padding 0.4s var(--ease); }
+#context-fold:not(.open) #context { padding-block: 0; } /* shut all the way: its padding would leave a sliver showing */
 #context .heads { display: flex; gap: 3px; flex-wrap: wrap; }
 #context .heads i {
   width: 16px; height: 16px; border-radius: 5px; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
@@ -178,12 +192,70 @@ body.talking #bottom { right: calc(var(--sheet) + 24px); }
 
 /* ---------- conversation ---------- */
 
+/* The conversation: a single button against the right edge, centred in height like the tools, that widens into
+   the chat and is as tall as the chat is long (chat.ts sets --chat-h), up to the screen's height. */
 #chat {
-  position: fixed; top: 64px; right: 12px; bottom: 12px; z-index: 3; width: var(--sheet); max-width: calc(100vw - 24px);
-  box-sizing: border-box; display: flex; flex-direction: column; border-radius: 22px; overflow: hidden;
-  transition: width 0.45s var(--ease);
+  position: fixed; right: 12px; top: calc(50% - 24px); z-index: 3; width: 48px; height: 48px;
+  box-sizing: border-box; display: flex; border-radius: 24px; overflow: hidden;
+  transition: width 0.5s var(--ease), height 0.5s var(--ease), top 0.5s var(--ease);
 }
-.sheet-head { display: flex; align-items: center; gap: 2px; padding: 6px; border-bottom: 1px solid var(--hair); }
+body.talking #chat { width: calc(var(--sheet) + 48px); height: var(--chat-h, 320px); top: calc(50% - var(--chat-h, 320px) / 2); }
+body.resizing #chat { transition: none; }
+#chat .rail { flex: none; width: 48px; display: flex; align-items: center; justify-content: center; }
+#chat .rail .icon { width: 40px; height: 40px; color: var(--muted); }
+#chat .rail .icon:hover, #chat .rail .icon.on { color: var(--ink); }
+#chat .rail svg { width: 20px; height: 20px; stroke-width: 1.5; }
+.chat-body {
+  position: relative; flex: none; width: var(--sheet); min-height: 0; display: flex; flex-direction: column;
+  border-right: 1px solid var(--hair); opacity: 0; visibility: hidden; transition: opacity 0.2s, visibility 0s 0.2s;
+}
+body.talking .chat-body { opacity: 1; visibility: visible; transition: opacity 0.35s 0.15s; }
+/* Its left edge widens or narrows it. */
+#chat-edge { position: absolute; top: 0; bottom: 0; left: 0; width: 8px; z-index: 3; cursor: ew-resize; display: none; }
+body.talking #chat-edge { display: block; }
+.sheet-head { display: flex; align-items: center; gap: 2px; padding: 6px 6px 6px 14px; border-bottom: 1px solid var(--hair); }
+.sheet-head h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; }
+
+/* ---------- tools ---------- */
+
+/* The toolbox: a rail of icons against the left edge, centred in height, that widens and grows to full height
+   into the chosen tool, as one piece of glass. The icons stay where they are; the tool fills in beside them. */
+#tools {
+  position: fixed; left: 12px; top: calc(50% - var(--rail) / 2); z-index: 3; width: 48px; height: var(--rail);
+  box-sizing: border-box; display: flex; border-radius: 24px; overflow: hidden;
+  transition: width 0.5s var(--ease), height 0.5s var(--ease), top 0.5s var(--ease);
+}
+body.tooling #tools { top: 12px; height: calc(100% - 24px); width: calc(48px + var(--panel)); }
+#tools .rail { flex: none; width: 48px; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 4px; }
+#tools .icon { width: 40px; height: 40px; color: var(--muted); }
+#tools svg { width: 20px; height: 20px; stroke-width: 1.5; }
+#tools svg .dot { fill: currentColor; stroke: none; }
+#tools .icon:hover, #tools .icon.on { color: var(--ink); }
+#tools .rule { flex: none; height: 1px; margin: 4px 8px; background: var(--hair); }
+/* The tool: laid out at full width from the start, so it is uncovered as the glass widens, not squeezed. */
+.tool-body {
+  flex: none; width: var(--panel); min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--hair);
+  opacity: 0; transition: opacity 0.2s;
+}
+body.tooling .tool-body { opacity: 1; transition: opacity 0.35s 0.15s; }
+.tool-body .pane { overflow: hidden auto; }
+.tool-body .pane .grid { flex: none; height: 240px; }
+.tool-body .note b { color: var(--ink); font-weight: 500; }
+/* The logit lens's readout of one column: each layer's top guess, the word finally made in white. */
+.readout { margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+.readout li { display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; align-items: center; gap: 0 8px; padding: 3px 6px; border-radius: 6px; color: var(--muted); }
+.readout li b { font: 500 12px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.readout li.hit b { color: var(--ink); }
+.readout li em { font-style: normal; font-size: 12px; }
+.readout li i { grid-column: 2 / -1; height: 2px; border-radius: 1px; }
+.readout li.head { display: block; padding-bottom: 6px; color: var(--muted); }
+.readout li.head b { color: var(--ink); }
+/* Attribution by layer: attention and MLP as bars either side of zero. */
+#attribution-layers { display: grid; grid-template-columns: 64px minmax(0, 1fr) minmax(0, 1fr); gap: 2px 8px; align-items: center; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#attribution-layers b { font-weight: 500; text-align: center; padding-bottom: 2px; }
+#attribution-layers em { font-style: normal; text-align: right; }
+#attribution-layers span { position: relative; height: 7px; background: linear-gradient(90deg, transparent calc(50% - 0.5px), var(--hair) calc(50% - 0.5px), var(--hair) calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
+#attribution-layers span i { position: absolute; top: 0; bottom: 0; border-radius: 2px; }
 .menu { position: absolute; top: 6px; right: 6px; z-index: 2; width: 270px; padding: 6px; border-radius: 16px; background-color: rgba(22, 25, 31, 0.92); }
 .menu .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 36px; padding: 0 8px; }
 .menu .note { margin: 4px 8px 6px; color: var(--muted); font-size: 12px; }
@@ -208,7 +280,6 @@ body.talking #bottom { right: calc(var(--sheet) + 24px); }
 .send:disabled { background: rgba(255, 255, 255, 0.25); cursor: default; }
 .send svg { stroke-width: 2; }
 
-body.wide { --sheet: 480px; }
 .pane { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
 .pane-bar { display: flex; align-items: center; gap: 12px; color: var(--muted); }
 .pane-bar input { height: 28px; box-sizing: border-box; border: 0; border-radius: 999px; padding: 0 10px; background: rgba(0, 0, 0, 0.3); outline: none; box-shadow: inset 0 0 0 1px var(--hair); }
@@ -223,9 +294,18 @@ body.wide { --sheet: 480px; }
 .menu .item { width: 100%; border: 0; border-radius: 8px; background: none; text-align: left; }
 .menu .item:hover { background: var(--hover); }
 .menu .item .muted { font-size: 12px; }
-#sheet-tabs { margin-right: auto; }
-#t-diff.on { background: rgba(252, 165, 10, 0.25); color: #fcd34d; }
-#context canvas { position: static; width: 140px; height: 26px; }
+/* Playback speed: a gauge and a thin track, slow at the left, as fast as the model runs at the right. */
+#t-speed-box { display: flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--muted); flex: none; }
+#t-speed-box svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
+#t-speed { -webkit-appearance: none; appearance: none; width: 120px; height: 18px; background: none; cursor: pointer; }
+#t-speed::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: linear-gradient(90deg, var(--ink) var(--v, 60%), rgba(255, 255, 255, 0.16) var(--v, 60%)); }
+#t-speed::-webkit-slider-thumb { -webkit-appearance: none; width: 13px; height: 13px; margin-top: -5px; border-radius: 50%; background: var(--ink); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5); transition: transform 0.15s; }
+#t-speed:hover::-webkit-slider-thumb, #t-speed:active::-webkit-slider-thumb { transform: scale(1.2); }
+#t-speed::-moz-range-track { height: 3px; border-radius: 2px; background: rgba(255, 255, 255, 0.16); }
+#t-speed::-moz-range-progress { height: 3px; border-radius: 2px; background: var(--ink); }
+#t-speed::-moz-range-thumb { width: 13px; height: 13px; border: 0; border-radius: 50%; background: var(--ink); }
+#t-speed-box:hover { color: var(--ink); }
+#t-speed-value { width: 44px; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); }
 #context b { color: var(--ink); font-weight: 500; }
 
 /* ---------- the Word tab's lookup ---------- */
@@ -318,7 +398,8 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: no
   position: fixed; inset: 0; z-index: 1; box-sizing: border-box; padding: 68px 16px 72px 12px; background: var(--bg);
   display: grid; grid-template-columns: 28px minmax(0, 1fr);
 }
-body.talking #neurons { padding-right: calc(var(--sheet) + 24px); padding-bottom: 150px; }
+#neurons { padding-left: var(--left); padding-right: var(--right); }
+body.talking #neurons { padding-bottom: 150px; }
 #neuron-layers { display: flex; flex-direction: column; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 #neuron-layers span { flex: 1; display: flex; align-items: center; justify-content: flex-end; padding-right: 6px; min-height: 0; overflow: hidden; }
 #neuron-map { position: static; width: 100%; height: 100%; border-radius: 6px; }
@@ -326,13 +407,24 @@ body.talking #neurons { padding-right: calc(var(--sheet) + 24px); padding-bottom
 #tip { position: fixed; z-index: 6; pointer-events: none; padding: 6px 10px; border-radius: 10px; white-space: pre; font-variant-numeric: tabular-nums; }
 #neuron-tip { position: fixed; z-index: 4; pointer-events: none; padding: 6px 10px; border-radius: 10px; white-space: pre; font-variant-numeric: tabular-nums; }
 
-@media (max-width: 1180px) {
-  #operate span { display: none; }
-}
 @media (max-width: 860px) {
   :root { --sheet: calc(100vw - 24px); }
-  body.talking #bottom { right: 12px; }
-  body.talking #chat { bottom: 190px; }
+  body.talking { --right: 72px; }
   #t-grain button { padding: 0 8px; }
 }
 #editor .seg.small button { padding: 0 9px; }
+.tool-body .concept-lists { flex: none; overflow: visible; } /* the panel scrolls, not each list */
+
+/* Quick labels (hint.ts). */
+#hint {
+  position: fixed; z-index: 9; pointer-events: none; padding: 5px 9px; border-radius: 8px; width: max-content;
+  max-width: 320px; white-space: normal; font-size: 12px; font-weight: 500; color: var(--ink); background: rgba(22, 25, 31, 0.94);
+  box-shadow: inset 0 0 0 1px var(--hair), 0 6px 18px rgba(0, 0, 0, 0.35); animation: hint 0.12s ease-out;
+}
+@keyframes hint { from { opacity: 0; } }
+
+.btn.small { height: 28px; padding: 0 10px; gap: 6px; font-size: 12px; color: var(--muted); }
+.btn.small:hover, .btn.small.on { color: var(--ink); }
+.menu .field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.menu .field input { width: 64px; height: 26px; box-sizing: border-box; padding: 0 8px; border: 0; border-radius: 8px; background: rgba(0, 0, 0, 0.3); box-shadow: inset 0 0 0 1px var(--hair); text-align: right; font-variant-numeric: tabular-nums; outline: none; }
+.menu .field input:focus { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3); }

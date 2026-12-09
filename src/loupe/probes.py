@@ -4,6 +4,10 @@
   edit made since shows as what it changed: each neuron and head, the stream after each layer, the output.
 - `attention_grid` gives one head's attention over the whole conversation, token by token, as the model is now.
 - `word_lens` gives the chance of a word at every layer of every pass: where in depth and in the answer it forms.
+- `logit_lens` reads every layer of every pass through the unembedding: what the model would say if it stopped there.
+- `attribution` splits the latest choice among the parts that wrote it (direct logit attribution): the embedding, each
+  head, each MLP and its neurons, by what each added to the margin of the chosen token over the runner-up.
+- `head_ablation` silences each head in turn and reruns the latest pass: how much the margin falls without it.
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ import numpy as np
 import torch
 
 from loupe.concept import token_ids
-from loupe.live import Live
+from loupe.live import Live, as_linear
 
 pack = lambda a: {"shape": list(a.shape), "data": base64.b64encode(np.asarray(a, np.float16).tobytes()).decode()}  # noqa: E731
 
@@ -69,7 +73,6 @@ def pass_diff(live: Live, ids: torch.Tensor, history: list[dict], k: int = 10) -
         "neurons": [{"layer": i, "neuron": n, "before": float(neurons_b[i][n]), "after": float(after["neurons"][i][n])} for _, i, n in flat],
         "heads": sorted(({"layer": i, "head": int(h), "change": float(d[h])} for i, d in per_head.items() for h in np.argsort(-d)[:3]),
                         key=lambda x: -x["change"])[:k],
-        "map": {"neurons": {i: pack(v) for i, v in neurons.items()}, "heads": {i: pack(v) for i, v in per_head.items()}},
     }
 
 
@@ -99,14 +102,14 @@ def attention_grid(live: Live, ids: torch.Tensor, layer: int, head: int, last: i
             "tokens": [live.tokenizer.decode([int(t)]) for t in shown], "weights": pack(got["w"])}
 
 
-def word_lens(live: Live, ids: torch.Tensor, history: list[dict], text: str) -> dict:
-    """The chance of `text` (its tokens' chances summed) read off the stream after the embedding and after each
-    layer, for every pass of the answer."""
+def lens_points(live: Live, history: list[dict], read):
+    """Every pass's stream after the embedding and after each layer, read through the final norm and the
+    unembedding into chances, then by `read` (chances [points, vocab], the pass's entry -> one value per point).
+    The grid of values, rows the embedding and then the layers of the latest pass's order, columns the passes."""
     if not history:
         raise ValueError("No finished token yet: let the answer make one first.")
-    word, tokens = token_ids(live, text)
     rows = [("embedding", -1)] + [("layer", i) for i in range(len(history[-1]["order"]))]
-    grid = np.full((len(rows), len(history)), np.nan)
+    grid: list[list] = [[None] * len(history) for _ in rows]
     live.wait()
     with live.lock, torch.no_grad():
         unembed = live.model.get_output_embeddings()
@@ -114,14 +117,143 @@ def word_lens(live: Live, ids: torch.Tensor, history: list[dict], text: str) -> 
         for c, entry in enumerate(history):
             if entry["points"] is None:
                 continue
-            p = torch.softmax(unembed(norm(entry["points"].to(live.device, unembed.weight.dtype))).float(), -1)[:, word].sum(-1).cpu().numpy()
+            values = read(torch.softmax(unembed(norm(entry["points"].to(live.device, unembed.weight.dtype))).float(), -1), entry)
             at = {kind: j for j, kind in enumerate(entry["kinds"])}
             for r, kind in enumerate(rows):
                 if kind in at:
-                    grid[r, c] = p[at[kind]]
-    order = history[-1]["order"]
+                    grid[r][c] = values[at[kind]]
+    return grid
+
+
+def columns(live: Live, ids: torch.Tensor, history: list[dict]) -> dict:
+    """Names for a lens grid's rows and columns: the layers, and for each pass the token read and the one made."""
     return {
-        "tokens": tokens, "rows": ["embedding"] + [f"layer {l}" for l in order],
+        "rows": ["embedding"] + [f"layer {i}" for i in history[-1]["order"]],
         "columns": [{"reads": live.tokenizer.decode([int(ids[e["length"] - 1])]), "made": live.tokenizer.decode([e["chosen"]])} for e in history],
-        "p": [[None if np.isnan(v) else round(float(v), 5) for v in row] for row in grid],
+    }
+
+
+def word_lens(live: Live, ids: torch.Tensor, history: list[dict], text: str) -> dict:
+    """The chance of `text` (its tokens' chances summed) read off the stream after the embedding and after each
+    layer, for every pass of the answer."""
+    word, tokens = token_ids(live, text)
+    grid = lens_points(live, history, lambda p, entry: [round(float(v), 5) for v in p[:, word].sum(-1)])
+    return {"tokens": tokens, **columns(live, ids, history), "p": grid}
+
+
+def logit_lens(live: Live, ids: torch.Tensor, history: list[dict]) -> dict:
+    """At every layer of every pass, the model's top guess read off the stream (`top`: token, chance) and the
+    chance it gives the token the pass finally chose (`chosen`): where in depth each word of the answer forms."""
+    tok = live.tokenizer
+
+    def read(p, entry):
+        best = p.max(-1)
+        return [[tok.decode([int(j)]), round(float(v), 4), round(float(c), 4)]
+                for v, j, c in zip(best.values, best.indices, p[:, entry["chosen"]])]
+
+    return {**columns(live, ids, history), "cells": lens_points(live, history, read)}
+
+
+def margin(live: Live, entry: dict) -> tuple[int, int]:
+    """The token a pass chose and its runner-up, from the pass's own output."""
+    best = entry["logprobs"].float().topk(2).indices.tolist()
+    chosen = entry["chosen"]
+    return chosen, best[1] if best[0] == chosen else best[0]
+
+
+def attribution(live: Live, ids: torch.Tensor, history: list[dict], k: int = 12) -> dict:
+    """Direct logit attribution for the latest pass: what each part wrote into the stream at the last position,
+    read through the final norm (its scale frozen at this pass's value, as is usual) and the unembedding, against
+    the margin of the chosen token over the runner-up. The parts' shares add up to the margin, but for biases."""
+    if not history:
+        raise ValueError("No finished token yet: let the answer make one first.")
+    entry = history[-1]
+    chosen, rival = margin(live, entry)
+    heads = live.model.config.num_attention_heads
+    live.wait()
+    with live.lock, torch.no_grad():
+        table = live.model.get_output_embeddings().weight
+        d = (table[chosen] - table[rival]).float().cpu()
+        x = torch.from_numpy(entry["out"][max(entry["out"])]).float()  # the stream after the last layer
+        if live.final_norm:
+            norm = live.module(live.final_norm)
+            y = norm(x.to(live.device, table.dtype)[None])[0].float().cpu()
+            bias = getattr(norm, "bias", None)
+            centred = bias is not None  # a LayerNorm takes the mean out too
+            if centred:
+                y, x = y - bias.float().cpu(), x - x.mean()
+            gain = torch.where(x.abs() > 1e-6, y / x, torch.zeros_like(x))  # the frozen norm, as a gain per channel
+            u = gain * d
+            if centred:
+                u = u - u.mean()  # (v - mean v) . u  ==  v . (u - mean u)
+        else:
+            u = d
+        neurons, per_head, layers = {}, {}, []
+        z, acts = latest(entry, "z"), latest(entry, "neurons")
+        for i, layer in enumerate(live.layers):
+            row = {"layer": i, "attention": None, "mlp": None}
+            if i in z and "o" in layer:
+                v = as_linear(live.module(layer["o"])).float().cpu().T @ u
+                per_head[i] = (torch.from_numpy(z[i]) * v).view(heads, -1).sum(-1).numpy()
+                row["attention"] = round(float(per_head[i].sum()), 4)
+            if i in acts and "down" in layer:
+                neurons[i] = acts[i] * (as_linear(live.module(layer["down"])).float().cpu().T @ u).numpy()
+                row["mlp"] = round(float(neurons[i].sum()), 4)
+            if row["attention"] is not None or row["mlp"] is not None:
+                layers.append(row)
+        kinds = {kind: j for j, kind in enumerate(entry["kinds"])}
+        embedding = float(entry["points"][kinds[("embedding", -1)]].float() @ u) if ("embedding", -1) in kinds else 0.0
+    lp = entry["logprobs"].float()
+    top = lambda scores, name: sorted(  # noqa: E731
+        ({"layer": i, name: int(j), "score": round(float(s[j]), 4)} for i, s in scores.items() for j in np.argsort(-np.abs(s))[:k]),
+        key=lambda x: -abs(x["score"]))[:k]
+    tok = live.tokenizer
+    return {
+        "chosen": tok.decode([chosen]), "rival": tok.decode([rival]), "margin": round(float(lp[chosen] - lp[rival]), 4),
+        "explained": round(embedding + sum(float(v.sum()) for v in per_head.values()) + sum(float(v.sum()) for v in neurons.values()), 4),
+        "embedding": round(embedding, 4), "layers": layers, "heads": top(per_head, "head"), "neurons": top(neurons, "neuron"),
+        "map": {"neurons": {i: pack(v) for i, v in neurons.items()}, "heads": {i: pack(v) for i, v in per_head.items()}},
+    }
+
+
+def head_ablation(live: Live, ids: torch.Tensor, history: list[dict], k: int = 12) -> dict:
+    """Zero-ablate every attention head in turn (its input to the output projection, at every position) and rerun
+    the latest pass on the model as it is now: how much the margin of the chosen token over the runner-up falls
+    without it. One batched run per layer: copy h of the input has head h silenced, the last copy none."""
+    if not history:
+        raise ValueError("No finished token yet: let the answer make one first.")
+    entry = history[-1]
+    chosen, rival = margin(live, entry)
+    heads = live.model.config.num_attention_heads
+    x = ids[: entry["length"]][None].repeat(heads + 1, 1)
+    effect = np.full((len(live.layers), heads), np.nan)
+    live.wait()
+    with live.lock, torch.no_grad():
+        x = x.to(live.device)
+        silence = torch.arange(heads, device=live.device)
+
+        def hook(m, args):
+            z = args[0].clone()
+            b, t, _ = z.shape
+            z.view(b, t, heads, -1)[silence, :, silence] = 0  # copy h, every position, head h
+            return (z, *args[1:])
+
+        base = None
+        for i, layer in enumerate(live.layers):
+            if "o" not in layer:
+                continue
+            h = live.module(layer["o"]).register_forward_pre_hook(hook)
+            try:
+                logits = live.model(x, use_cache=False, logits_to_keep=1).logits[:, -1].float()
+            finally:
+                h.remove()
+            gap = (logits[:, chosen] - logits[:, rival]).cpu().numpy()
+            base = float(gap[-1])
+            effect[i] = gap[-1] - gap[:-1]
+    tok = live.tokenizer
+    order = np.argsort(-np.nan_to_num(np.abs(effect)), axis=None)[:k]
+    return {
+        "chosen": tok.decode([chosen]), "rival": tok.decode([rival]), "margin": None if base is None else round(base, 4),
+        "effect": [[None if np.isnan(v) else round(float(v), 4) for v in row] for row in effect],
+        "top": [{"layer": int(i), "head": int(j), "drop": round(float(effect[i, j]), 4)} for i, j in zip(*np.unravel_index(order, effect.shape))],
     }

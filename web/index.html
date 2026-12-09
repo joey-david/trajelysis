@@ -13,83 +13,115 @@
   <header id="top" class="glass capsule">
     <button id="model" class="model" title="Open another model"></button>
     <div id="mode" class="seg" role="tablist">
-      <button data-mode="2" class="on" title="Flat map (2)">2D</button><button data-mode="3" title="Layers stacked in depth (3)">3D</button><button data-mode="n" title="Every neuron of every layer">Neurons</button>
+      <button data-mode="2" class="on" title="Flat map · 2">2D</button><button data-mode="3" title="Layers in depth · 3">3D</button><button data-mode="n" title="Every neuron">Neurons</button>
     </div>
-    <button id="key-open" class="icon" title="What the colours mean"><i class="ramp weights"></i><i class="ramp heat"></i></button>
+    <button id="recenter" class="icon" title="Whole model · 0"><svg viewBox="0 0 16 16"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/><circle cx="8" cy="8" r="1.5"/></svg></button>
+    <button id="key-open" class="icon" title="Colour key"><i class="ramp weights"></i><i class="ramp heat"></i></button>
   </header>
   <div id="key" class="glass menu" hidden>
     <div class="row"><span class="key"><i class="ramp weights"></i>Weights</span><span class="muted">negative, zero, positive</span></div>
-    <label class="row" id="lit-row" hidden><span class="key"><i class="ramp heat"></i><span id="lit-label">Activity</span></span><input type="checkbox" id="lit" class="switch" title="Show or hide how hard each part worked"></label>
+    <div class="row" id="lit-row"><span class="key"><i class="ramp heat"></i><span id="lit-label">Activity</span></span><span class="muted" id="lit-range">weak to strong</span><input type="checkbox" id="lit" class="switch" title="Show the run's activity"></div>
     <p class="note">Activity runs from weak to strong: how hard each part worked, or how closely it is tied to a word.</p>
   </div>
 
-  <aside id="chat" class="glass sheet" hidden>
-    <div class="sheet-head">
-      <div id="sheet-tabs" class="seg small">
-        <button data-tab="talk" class="on">Conversation</button><button data-tab="attention" title="One head's attention over the conversation">Attention</button><button data-tab="word" title="A word: the units tied to it, and where in the answer it forms">Word</button>
+  <!-- The conversation: one button against the right edge, mirroring the tools, that widens into the chat and
+       grows with it. -->
+  <aside id="chat" class="glass">
+    <div class="chat-body">
+      <div class="sheet-head">
+        <h2>Conversation</h2>
+        <button id="chat-options" class="btn small" title="Chat format, answer length, sessions"><svg viewBox="0 0 16 16"><path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6"/><circle cx="10" cy="4.5" r="1.5"/><circle cx="6" cy="11.5" r="1.5"/></svg>Settings</button>
       </div>
-      <button id="chat-options" class="icon" title="Options"><svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12.5" cy="8" r="1"/></svg></button>
-    </div>
-    <div id="chat-menu" class="glass menu" hidden>
-      <button class="row item" id="chat-clear">New conversation</button>
-      <div class="rule"></div>
-      <label class="row">Use the chat format<input type="checkbox" id="chat-format" class="switch" checked></label>
-      <div class="row">Longest answer
-        <div id="chat-length" class="seg small"><button data-n="16">16</button><button data-n="64" class="on">64</button><button data-n="256">256</button></div>
+      <div id="chat-menu" class="glass menu" hidden>
+        <button class="row item" id="chat-clear">New conversation</button>
+        <div class="rule"></div>
+        <label class="row">Use the chat format<input type="checkbox" id="chat-format" class="switch" checked></label>
+        <label class="row">Longest answer<span class="field"><input type="number" id="chat-length" min="1" max="2048" step="1" value="64">tokens</span></label>
+        <p class="note">Without the chat format, messages are joined and continued as plain text, as base models expect.</p>
+        <div class="rule"></div>
+        <button class="row item" id="session-save">Save session<span class="muted">model, edits, conversation</span></button>
+        <button class="row item" id="session-open">Open session…</button>
+        <input type="file" id="session-file" accept=".json,application/json" hidden>
+        <div class="rule"></div>
+        <button class="row item" data-operate><span>Connect an agent</span><span class="muted">Claude Code, Codex, agy</span></button>
       </div>
-      <p class="note">Without the chat format, messages are joined and continued as plain text, as base models expect.</p>
-      <div class="rule"></div>
-      <button class="row item" id="session-save">Save session<span class="muted">model, edits, conversation</span></button>
-      <button class="row item" id="session-open">Open session…</button>
-      <input type="file" id="session-file" accept=".json,application/json" hidden>
-      <div class="rule"></div>
-      <button class="row item" data-operate><span>Connect an agent</span><span class="muted">Claude Code, Codex, agy</span></button>
-    </div>
-    <div id="chat-log"><p class="empty">Ask something. The answer then waits inside the model, and you step it forward from the bar below. Anything you change while it waits acts on what runs next.</p></div>
-    <form id="chat-form" class="composer">
-      <textarea rows="1" placeholder="Message the model"></textarea>
-      <button class="send" title="Send (Enter)"><svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
-    </form>
-    <div id="attention-pane" class="pane" hidden>
-      <div class="pane-bar">
-        <label>Layer <input type="number" id="attention-layer" min="0" value="0"></label>
-        <label>Head <input type="number" id="attention-head" min="0" value="0"></label>
-        <span class="muted" id="attention-note">follows the pass</span>
-      </div>
-      <canvas id="attention-grid" class="grid"></canvas>
-      <p class="note">Each row is a token reading the ones before it, on the model as it is now; brighter is read more. Clicking a head above the bar picks it here.</p>
-    </div>
-    <div id="word-pane" class="pane" hidden>
-      <form class="pane-bar" id="word-form">
-        <input type="search" id="word" placeholder="A word, e.g. Paris" autocomplete="off" spellcheck="false">
-        <div class="seg small" id="concept-source">
-          <button type="button" data-source="weights" class="on" title="What each unit's output can write towards the word, from the weights alone">Can write it</button><button type="button" data-source="answer" title="What each unit wrote towards the word over the latest answer">Wrote it</button>
-        </div>
+      <div id="chat-log"><p class="empty">Ask something. The answer then waits inside the model, and you step it forward from the bar below. Anything you change while it waits acts on what runs next.</p></div>
+      <form id="chat-form" class="composer">
+        <textarea rows="1" placeholder="Message the model"></textarea>
+        <button class="send" title="Send · Enter"><svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
       </form>
-      <p class="note" id="word-note">The neurons and heads whose output pushes the model to say the word light up on the map; click one to go to it.</p>
-      <canvas id="lens-grid" class="grid" hidden title="The chance of the word after the embedding (bottom) and each layer (up), at each token of the answer (across)"></canvas>
-      <div class="concept-lists"></div>
     </div>
+    <div class="rail"><button id="chat-toggle" class="icon" title="Conversation"><svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-4.5 3.5V17H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/><path d="M8 10h8M8 13h5"/></svg></button></div>
+    <div id="chat-edge" title="Drag to resize"></div>
   </aside>
+
+  <!-- The tools rail: one icon per way of looking into the model, each opening the panel beside it. -->
+  <!-- The tools: a rail of icons, one per way of looking into the model, that widens into the chosen tool. -->
+  <nav id="tools" class="glass">
+    <div class="rail">
+      <button class="icon" data-tool="lens" title="Logit lens"><svg viewBox="0 0 24 24"><path d="M3 6h8M3 11h5M3 16h8"/><circle cx="15.5" cy="11" r="4.5"/><path d="m18.8 14.3 2.7 2.7"/></svg></button>
+      <button class="icon" data-tool="attribution" title="Attribution"><svg viewBox="0 0 24 24"><path d="M3 20.5h18"/><rect x="4" y="13.5" width="4.2" height="7" rx="1"/><rect x="9.9" y="8.5" width="4.2" height="5" rx="1"/><rect x="15.8" y="3.5" width="4.2" height="5" rx="1"/></svg></button>
+      <button class="icon" data-tool="ablation" title="Head ablation"><svg viewBox="0 0 24 24"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="7" r="3"/><circle cx="7" cy="17" r="3"/><path d="m14.5 14.5 5 5m0-5-5 5"/></svg></button>
+      <button class="icon" data-tool="attention" title="Attention"><svg viewBox="0 0 24 24"><path d="M20 17C20 7.5 4 7.5 4 17M20 17c0-5.5-7-5.5-7 0"/><circle cx="4" cy="18.5" r="1.4" class="dot"/><circle cx="13" cy="18.5" r="1.4" class="dot"/><circle cx="20" cy="18.5" r="1.4" class="dot"/></svg></button>
+      <button class="icon" data-tool="word" title="Word"><svg viewBox="0 0 24 24"><path d="M3.5 19 8.5 5h1l5 14M5.4 14h7.2M19 5.5v13M17 5.5h4M17 18.5h4"/></svg></button>
+      <div class="rule"></div>
+      <button class="icon" data-operate title="Connect an agent"><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3.5"/><path d="m7.5 10 2.8 2.5-2.8 2.5M13 15h3.5"/></svg></button>
+    </div>
+    <div class="tool-body">
+      <div class="sheet-head"><h2 id="tool-title"></h2><button id="tool-close" class="icon" title="Close · Esc"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
+      <div id="lens-pane" class="pane" hidden>
+        <p class="note" id="lens-note">Each column is a token of the answer, each row a layer, the embedding at the bottom. Brighter: surer of the word the model finally chose. Click a column to read its guesses.</p>
+        <canvas id="logit-grid" class="grid"></canvas>
+        <ol id="lens-column" class="readout"></ol>
+      </div>
+      <div id="attribution-pane" class="pane" hidden>
+        <p class="note" id="attribution-note">What each part wrote towards the latest word, over the runner-up, read straight through the unembedding. Warm pushed for it, cool against.</p>
+        <div id="attribution-layers"></div>
+        <div class="concept-lists" id="attribution-lists"></div>
+      </div>
+      <div id="ablation-pane" class="pane" hidden>
+        <p class="note" id="ablation-note">Each head silenced in turn, the latest pass run again: how much surer of its word the model was with the head. Rows are layers, the last at the top.</p>
+        <canvas id="ablation-grid" class="grid"></canvas>
+        <div class="concept-lists" id="ablation-lists"></div>
+      </div>
+      <div id="attention-pane" class="pane" hidden>
+        <div class="pane-bar">
+          <label>Layer <input type="number" id="attention-layer" min="0" value="0"></label>
+          <label>Head <input type="number" id="attention-head" min="0" value="0"></label>
+          <span class="muted" id="attention-note">follows the pass</span>
+        </div>
+        <canvas id="attention-grid" class="grid"></canvas>
+        <p class="note">Each row is a token reading the ones before it, on the model as it is now; brighter is read more. Clicking a head above the stepping bar picks it here.</p>
+      </div>
+      <div id="word-pane" class="pane" hidden>
+        <form class="pane-bar" id="word-form">
+          <input type="search" id="word" placeholder="A word, e.g. Paris" autocomplete="off" spellcheck="false">
+          <div class="seg small" id="concept-source">
+            <button type="button" data-source="weights" class="on" title="From the weights alone">Can write it</button><button type="button" data-source="answer" title="In the latest answer">Wrote it</button>
+          </div>
+        </form>
+        <p class="note" id="word-note">The neurons and heads whose output pushes the model to say the word light up on the map; click one to go to it.</p>
+        <canvas id="lens-grid" class="grid" hidden title="The chance of the word after the embedding (bottom) and each layer (up), at each token of the answer (across)"></canvas>
+        <div class="concept-lists"></div>
+      </div>
+    </div>
+  </nav>
 
   <div id="bottom">
     <div id="transport" class="glass" hidden>
       <div id="context-fold"><div id="context"></div></div>
       <canvas id="t-timeline"></canvas>
       <div class="controls">
-        <button id="t-play" class="icon solid" title="Play or pause (Space)"><svg class="play" viewBox="0 0 16 16"><path d="M5 3.5v9l7.5-4.5z"/></svg><svg class="pause" viewBox="0 0 16 16"><path d="M5.5 3.5v9M10.5 3.5v9"/></svg></button>
-        <button id="t-step" class="btn primary" title="Run to the next stop (→)">Step<kbd>→</kbd></button>
-        <div id="t-grain" class="seg" title="How far a step goes ([ and ] change it)">
-          <button data-grain="op" title="Heads, attention, neurons, then the layer's output">Op</button><button data-grain="sublayer" class="on" title="After attention, after the MLP">Sublayer</button><button data-grain="layer">Layer</button><button data-grain="token" title="One whole forward pass, making one token">Token</button><button data-grain="answer" title="To the end of the answer">Answer</button>
+        <button id="t-play" class="icon solid" title="Play · Space"><svg class="play" viewBox="0 0 16 16"><path d="M5 3.5v9l7.5-4.5z"/></svg><svg class="pause" viewBox="0 0 16 16"><path d="M5.5 3.5v9M10.5 3.5v9"/></svg></button>
+        <button id="t-step" class="btn primary">Step<kbd>→</kbd></button>
+        <div id="t-grain" class="seg" title="Step size · [ ]">
+          <button data-grain="op" title="Heads, attention, neurons, output">Op</button><button data-grain="sublayer" class="on" title="Attention, then MLP">Sublayer</button><button data-grain="layer">Layer</button><button data-grain="token">Token</button><button data-grain="answer">Answer</button>
         </div>
         <div class="status"><div id="t-where"></div><div id="t-lens"></div></div>
-        <button id="t-diff" class="icon" title="Compare: rerun the last token on the model as it is now and light what your edits changed"><svg viewBox="0 0 16 16"><path d="M8 2.5 14 13.5H2z"/></svg></button>
+        <label id="t-speed-box" title="Speed, as a share of real time"><svg viewBox="0 0 16 16"><path d="M2.5 10.5a5.5 5.5 0 1 1 11 0M8 10.5l3-3.5"/></svg><input id="t-speed" type="range" min="0" max="1" step="0.005" value="0.4"><span id="t-speed-value"></span></label>
       </div>
     </div>
-    <div id="dock" class="glass capsule">
-      <button id="chat-open" class="btn"><svg viewBox="0 0 16 16"><path d="M3 3.5h10a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 13 11.5H8l-3 2.5v-2.5H3A1.5 1.5 0 0 1 1.5 10V5A1.5 1.5 0 0 1 3 3.5z"/></svg>Talk to the model</button>
-      <button id="operate" class="btn" data-operate title="Let Claude Code, Codex or agy inspect and edit this model"><svg viewBox="0 0 16 16"><path d="M2.5 4.5 6 8l-3.5 3.5M8 12h5.5"/></svg><span>Connect an agent</span></button>
-    </div>
+    <div id="start" class="glass capsule"><button class="btn"><svg viewBox="0 0 16 16"><path d="M5 3.5v9l7.5-4.5z" fill="currentColor"/></svg>Start generation</button></div>
   </div>
 
   <div id="agent" class="glass" hidden>

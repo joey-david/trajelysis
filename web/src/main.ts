@@ -4,7 +4,7 @@
 // edits show here as they make them.
 
 import "./app.css";
-import { Activity, type Flow, type Packed, type Step, unpack } from "./activity";
+import { Activity, type Flow, type Step } from "./activity";
 import { type Aim, aimAt, aimRect, framesAt } from "./aim";
 import { onState, watchState } from "./api";
 import { type Answer, Chat } from "./chat";
@@ -12,11 +12,13 @@ import { Concept } from "./concept";
 import { Editor } from "./editor";
 import { Glass } from "./glass";
 import { type Frame, buildLayout, regionRect } from "./layout";
-import { Overlay } from "./overlay";
+import { Overlay, hopTime } from "./overlay";
 import { NeuronView } from "./neurons";
 import { Picker } from "./picker";
 import { MapScene } from "./scene";
-import { Space } from "./space";
+import { Space, type Viewpoint } from "./space";
+import { Toolbox } from "./tools";
+import "./hint";
 import { type At, Targets, groupRect, layerOf } from "./targets";
 import { Tiles } from "./tiles";
 import type { Structure } from "./types";
@@ -40,39 +42,31 @@ async function start(): Promise<void> {
   // its switch is on. Both colour the weights by the heat ramp; a pass also veils what has not run yet, outlines
   // the part running now, draws its route through the layers and marks the token rows read and in the running.
   const config = structure.model.config;
-  const chat = new Chat(structure.model.ref, Number(config.num_hidden_layers ?? config.n_layer ?? 0), Number(config.num_attention_heads ?? config.n_head ?? 1));
-  const stepped = new Activity(), activity = new Activity(), changed = new Activity(), lit = $<HTMLInputElement>("#lit");
-  let diffShown = false;
+  const chat = new Chat(structure.model.ref);
+  const stepped = new Activity(), activity = new Activity(), lit = $<HTMLInputElement>("#lit");
   let passShown = false;
   const concept = new Concept();
+  const toolbox = new Toolbox(Number(config.num_hidden_layers ?? config.n_layer ?? 0), Number(config.num_attention_heads ?? config.n_head ?? 1));
   const light = () => {
-    // A word looked up, then what the edits changed, take over the map; the pass's marks step aside meanwhile.
-    const over = concept.lit ? { a: concept.lit, label: `tied to “${concept.text}”` } : diffShown ? { a: changed, label: "changed by the edits" } : null;
+    // A word looked up, or what an open tool found, takes over the map; the pass's marks step aside meanwhile.
+    const over = concept.lit ? { a: concept.lit, label: `tied to “${concept.text}”` } : toolbox.lit;
     const a = over?.a ?? (passShown ? stepped : lit.checked ? activity : null);
     overlay.quiet = over !== null;
     // The key says what lights the map; only an agent's run can be switched off there.
     const fixed = over !== null || passShown;
-    $("#lit-row").hidden = !fixed && run === 0;
-    lit.hidden = fixed;
+    lit.hidden = fixed || run === 0; // the activity ramp is always in the key; only an agent's run can be switched off
+    $("#lit-range").hidden = !lit.hidden;
     $("#lit-label").textContent = over ? `Activity ${over.label}` : passShown ? "Activity in this pass" : `Activity ${litLabel}`;
-    $("#key-open").classList.toggle("dim", !a);
     scene.activity = a;
     ui.activity = a;
     if (neurons.open) refreshNeurons();
     dirty = true;
   };
   concept.onChange = () => light();
-  chat.onTab = (word) => { concept.active = word; light(); };
-  chat.onDiff = (d) => {
-    diffShown = d !== null;
-    if (d) {
-      const byLayer = (rec: Record<string, Packed>) => new Map(Object.entries(rec).map(([l, p]) => [Number(l), unpack(p)]));
-      changed.setUnits(byLayer(d.map.neurons), byLayer(d.map.heads), [0.9, 0.5]);
-    }
-    light();
-  };
-  // A unit picked in the lookup: frame it with some of its neighbours, and outline it.
-  concept.onPick = (layer, role, index) => {
+  toolbox.onChange = () => { concept.active = toolbox.current === "word"; light(); };
+  chat.onHead = (layer, head, picked) => (picked ? toolbox.attention.pick(layer, head) : toolbox.attention.follow(layer, head));
+  // A unit picked in a tool: frame it with some of its neighbours, and outline it.
+  concept.onPick = toolbox.onPick = (layer, role, index) => {
     const p = layout.placed.find((q) => q.node.role === role && q.groups && layerOf(q.node.path) === layer);
     if (!p) return;
     const r = groupRect(p, index), wide = r.w < r.h, pad = (wide ? r.w : r.h) * (role === "down" ? 40 : 2);
@@ -81,22 +75,40 @@ async function start(): Promise<void> {
     dirty = true;
   };
   const refreshNeurons = () => {
-    const shown = concept.lit ?? (diffShown ? changed : passShown ? stepped : null);
+    const shown = concept.lit ?? toolbox.lit?.a ?? (passShown ? stepped : null);
     if (shown) { const n = shown.neuronRows(); neurons.set(n.names, n.rows); } else neurons.load();
   };
   const embedding = layout.placed.find((p) => p.node.kind === "embedding"), unembedding = layout.placed.find((p) => p.node.kind === "lm_head") ?? embedding;
   const shown = (t: string) => JSON.stringify(t).slice(1, -1);
   let flowAt = "";
   let stood: { pass: number; step: { index: number; sub: number } } | null = null; // where the pass was at the last step
+  let streaming = false; // an answer is streaming in, a token at a time
+  // The camera follows the pass until the user moves it, and again from their next step or play.
+  let following = true;
+  const follow = (on: boolean) => { following = on; };
+  chat.onGo = () => follow(true);
+  // Recenter: the whole model in view; pressed again, back to where you were (until you move the view yourself).
+  let before: Viewpoint | null = null;
+  const away = (v: Viewpoint | null) => { before = v; $("#recenter").classList.toggle("on", !!v); $("#recenter").title = v ? "Back to where you were · 0" : "Whole model · 0"; };
+  const recenter = () => {
+    if (before && before.mode === space.mode) { space.restore(before); away(null); }
+    else { const v = space.viewpoint(); space.home(); away(v); }
+    focused = null;
+    if (passShown) follow(false);
+    dirty = true;
+  };
+  $("#recenter").addEventListener("click", recenter);
   let revealing: { show: (s: Step) => void; at: Step | undefined } | null = null; // the map lit as far as the pulse has gone
   // Follow: keep the running part in the free space (below the top bar, above the stepping bar, left of the
   // conversation). While it is there and not tiny, the camera stays put; else it glides to frame the whole layer,
   // so stepping through a layer's parts moves the view once per layer, not once per part.
   const follow_ = (part: { rect: Rect; g: number }, layer: number | undefined) => {
-    const free = { x0: 0, y0: 64, x1: innerWidth - (document.body.classList.contains("talking") ? 364 : 0), y1: innerHeight - 150 };
-    const q = [[0, 0], [1, 0], [1, 1], [0, 1]].map(([u, v]) => space.project(part.rect.x + u * part.rect.w, part.rect.y + v * part.rect.h, part.g));
-    if (q.every((p) => p)) {
-      const xs = q.map((p) => p![0]), ys = q.map((p) => p![1]);
+    // Between the tools (rail, or its panel when open) and the conversation, when open.
+    const left = $("#tools"), right = $("#chat");
+    const free = { x0: left.getBoundingClientRect().right + 12, y0: 64, x1: right.hidden ? innerWidth : right.getBoundingClientRect().left - 12, y1: innerHeight - 150 };
+    const q = overlay.shapes(space, part).flat(); // in the tower a layer is several cards
+    if (q.length) {
+      const xs = q.map((p) => p[0]), ys = q.map((p) => p[1]);
       const inside = Math.min(...xs) >= free.x0 && Math.max(...xs) <= free.x1 && Math.min(...ys) >= free.y0 && Math.max(...ys) <= free.y1;
       const big = Math.max(...xs) - Math.min(...xs) > 0.15 * (free.x1 - free.x0) || Math.max(...ys) - Math.min(...ys) > 0.15 * (free.y1 - free.y0);
       if (inside && big) return;
@@ -106,14 +118,16 @@ async function start(): Promise<void> {
     const fx = (free.x1 - free.x0) / innerWidth, top = free.y0 / innerHeight, fy = (free.y1 - free.y0) / innerHeight, h = r.h / fy;
     space.fly({ x: r.x, y: r.y - top * h, w: r.w / fx, h }, g, true);
   };
-  chat.onStep = (answer: Answer | null, pass, step) => {
+  chat.onStep = (answer: Answer | null, pass, step, pace, stream) => {
     passShown = !!(answer && pass && step);
+    toolbox.refresh(answer);
     if (answer && pass && step) {
       // The map shows the pass as far as `s`: lit, veiled and outlined there.
+      // While an answer streams, each token sweeps over the last one's light instead of starting from dark.
       const show = (s: Step) => {
-        stepped.setPass(pass, step, s);
+        stepped.setPass(pass, step, s, !!stream);
         const at = targets.pass(pass.order, s);
-        overlay.veil = at.veil;
+        overlay.veil = stream ? [] : at.veil;
         overlay.current = at.current;
         overlay.route = { order: pass.order, step: s, activity: stepped };
         dirty = true;
@@ -152,27 +166,33 @@ async function start(): Promise<void> {
         };
         // It waits for the flow maps, which say where in each matrix the signal went, but not long; meanwhile and
         // while it runs, the map stays lit only as far as the pulse has gone.
-        overlay.pulse = null;
         show(from);
         const launch = () => {
           if (stood?.step !== step) return;
           stepped.setPass(pass, step); // the route reads the whole step: which units fired, the stream they read
-          overlay.pulse = { hops: targets.route(pass.order, from, step, stepped, ends), start: performance.now() };
+          const hops = targets.route(pass.order, from, step, stepped, ends);
+          // While an answer streams, each token's pass runs in about the time the next one takes to come.
+          overlay.launch({ hops, start: performance.now(), per: pace ? (0.9 * pace) / Math.max(1, hops.length) : hopTime(hops.length) });
           show(from);
           revealing = { show, at: undefined };
           dirty = true;
         };
-        Promise.race([flowIn, new Promise((r) => setTimeout(r, 250))]).then(launch, launch);
+        // At speed it leaves at once with what it has: a late pulse would run behind the pass.
+        Promise.race([flowIn, new Promise((r) => setTimeout(r, pace && pace < 600 ? 0 : 250))]).then(launch, launch);
       } else show(step);
       stood = { pass: answer.pass, step };
-      if (where.current) follow_(where.current, pass.order[step.index]);
+      // Follow the part running; while an answer streams, frame the whole model once and hold still.
+      if (following && stream && !streaming) { if (space.mode === "3d") space.home(); else follow_({ rect: layout.bounds, g: -1 }, undefined); }
+      else if (following && !stream && where.current) follow_(where.current, pass.order[step.index]);
+      streaming = !!stream;
     } else {
       overlay.veil = [];
       overlay.current = null;
       overlay.route = null;
       overlay.rows = [];
-      overlay.pulse = null;
+      overlay.launch(null);
       revealing = null;
+      follow(true); // a new answer is followed again
       stood = null;
     }
     light();
@@ -197,7 +217,7 @@ async function start(): Promise<void> {
     tiles.setVersions(s.versions);
     overlay.marks = targets.marks(s.edits);
     dirty = true;
-    if (JSON.stringify(s.edits) !== edits) { edits = JSON.stringify(s.edits); chat.refresh(); }
+    if (JSON.stringify(s.edits) !== edits) { edits = JSON.stringify(s.edits); chat.refresh(); toolbox.forget(); }
     if (s.run && s.run.n !== run) {
       run = s.run.n;
       await activity.load();
@@ -207,6 +227,7 @@ async function start(): Promise<void> {
     }
   });
   space.controls.addEventListener("change", () => { dirty = true; });
+  space.controls.addEventListener("start", () => { space.hold(); away(null); if (passShown) follow(false); }); // the user turns the tower
 
   const resize = () => {
     space.resize(innerWidth, innerHeight);
@@ -232,12 +253,15 @@ async function start(): Promise<void> {
   /* ---------- input in 2D (3D's is OrbitControls') ---------- */
 
   gl.addEventListener("wheel", (e) => {
+    if (space.mode === "3d") { space.hold(); away(null); if (passShown) follow(false); return; } // the tower's own controls zoom
     if (space.mode !== "2d") return;
     e.preventDefault();
     // Pinch arrives as a wheel event with ctrlKey and small deltas; mouse wheels may count lines.
     const rate = e.ctrlKey ? 0.012 : e.deltaMode === 1 ? 0.05 : 0.0022;
     view.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * rate));
     focused = null;
+    away(null);
+    if (passShown) follow(false);
     dirty = true;
   }, { passive: false });
 
@@ -275,8 +299,7 @@ async function start(): Promise<void> {
     drag = null;
     gl.classList.remove("dragging");
     dirty = true;
-    if (moved >= 3) { focused = null; return; } // a drag: the view is the user's now
-    chat.show(false); // a click: the sheet folds away
+    if (moved >= 3) { focused = null; away(null); if (passShown) follow(false); return; } // a drag: the view is the user's now
     overlay.selected = null;
     if (!aim) { editor.hide(); return; }
     if (aim.kind === "part") {
@@ -285,6 +308,8 @@ async function start(): Promise<void> {
       if (space.mode === "2d") space.fly(f, f.group);
       else setMode("2", f); // the tower lays flat onto it
       focused = f;
+      away(null);
+      if (passShown) follow(false);
     } else editor.open(aim, e.clientX, e.clientY);
   });
   gl.addEventListener("pointercancel", () => { drag = null; gl.classList.remove("dragging"); });
@@ -292,7 +317,7 @@ async function start(): Promise<void> {
 
   addEventListener("keydown", (e) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-    if (e.key === "0") { space.home(); focused = null; }
+    if (e.key === "0") recenter();
     else if (e.key === "2" || e.key === "3") setMode(e.key);
     else if (e.key === "Escape") {
       // Out: the innermost module around the centre that framing would shrink.

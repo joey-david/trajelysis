@@ -1,4 +1,4 @@
-// Talk to the model and watch it answer one step at a time. The conversation sits in a sheet on the right; the
+// Talk to the model and watch it answer one step at a time. The conversation sits in a sidebar on the right; the
 // bar at the bottom steps the answer: by op (heads, attention, neurons, the layer's output), sublayer, layer,
 // token or the whole answer, or to any later point of the pass clicked on its timeline. Between steps the answer
 // waits inside the forward pass, so edits made then (from here, or by an agent) act on what runs next. Earlier
@@ -7,7 +7,6 @@
 import { type Pass, type Packed, type Step, heatCss, unpack } from "./activity";
 import { tool } from "./api";
 import { Glass } from "./glass";
-import { AttentionPane, LensPane } from "./panes";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const pct = (p: number) => (p >= 0.995 ? "100%" : p >= 0.1 ? `${Math.round(p * 100)}%` : p >= 0.001 ? `${(p * 100).toFixed(1)}%` : "<0.1%");
@@ -17,15 +16,9 @@ const escape = (s: string) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<":
 type Kind = "embedding" | "heads" | "attention" | "neurons" | "layer" | "token" | "done";
 interface Event { kind: Kind; index: number; layer: number | null }
 interface Lens { kind: Kind; index: number; top: [string, number, number][] }
-/** What compare_pass finds (see probes.py): the last token rerun on the model as it is now, against the record. */
-export interface Diff {
-  reads: string; chose: string; before: [string, number][]; after: [string, number][]; kl: number;
-  stream: { layer: number; change: number }[]; first_changed_layer: number | null;
-  map: { neurons: Record<string, Packed>; heads: Record<string, Packed> };
-}
-
 export interface Answer {
   event: Event | null; pass: number; prompt: number; template: boolean;
+  seconds: number | null; // how long the latest whole pass took the model, pauses left out: real time
   tokens: [string, boolean, number][];
   record: (Pass & { lens: Lens[]; token: string | null; curve: (number | null)[] | null }) | null;
 }
@@ -36,6 +29,15 @@ const STOPS = ["heads", "attention", "neurons", "layer"] as const;
 const PLACE: Record<string, string> = { heads: "heads computed", attention: "after attention", neurons: "neurons computed", layer: "done" };
 
 /** A point of the pass on the timeline: 0 the embedding, 4i+1..4i+4 layer i's stops, 4L+1 the token chosen. */
+/** The kinds of stop each step size halts at (as the stepper's GRAINS). */
+const STOPS_OF: Record<string, Set<string>> = {
+  op: new Set(["embedding", "heads", "attention", "neurons", "layer", "token"]),
+  sublayer: new Set(["embedding", "attention", "layer", "token"]),
+  layer: new Set(["embedding", "layer", "token"]),
+  token: new Set(["token"]),
+};
+/** The kind of stop at a position of a pass of `layers` layers. */
+const kindAt = (q: number, layers: number) => (q === 0 ? "embedding" : q === 4 * layers + 1 ? "token" : STOPS[(q - 1) % 4]);
 const posOf = (e: Event, layers: number) =>
   e.kind === "embedding" ? 0 : e.kind === "token" || e.kind === "done" ? 4 * layers + 1 : 4 * e.index + 1 + STOPS.indexOf(e.kind as (typeof STOPS)[number]);
 
@@ -55,35 +57,51 @@ export class Chat {
   private busy = false;
   private hoverPos = -1;
   private back: number | null = null; // an earlier point of the pass being looked at
-  private diff: Diff | null = null; // what the edits since the last token changed, while shown
-  private attention: AttentionPane;
-  private lens = new LensPane();
-  private sheet = new Glass(this.panel, () => $("#dock"), () => false); // the map folds it away on a click (see main)
   private menu = new Glass($("#chat-menu"), () => $("#chat-options"));
-  private tabName = "talk";
-  /** Called when the Word tab comes or goes. */
-  onTab: (word: boolean) => void = () => {};
-  /** Called with what the edits changed (null: nothing shown), to light the map. */
-  onDiff: (diff: Diff | null) => void = () => {};
-  /** Called with the answer and where its pass stands, to light the map; nulls when there is none. */
-  onStep: (answer: Answer | null, pass: Pass | null, step: Step | null) => void = () => {};
+  private started = false; // the start button was pressed: the stepping bar stays from then on
+  /** Called with the head the bar's strip points at: `picked` by a click, or the strongest where the pass is. */
+  onHead: (layer: number, head: number, picked: boolean) => void = () => {};
+  /** Called when the user steps or plays: the camera follows the pass again. */
+  onGo: () => void = () => {};
+  speed = 0.4; // the playback slider, 0..1: a share of real time on a log scale (see rate)
+  /** Called with the answer and where its pass stands, to light the map; nulls when there is none. `pace`, while
+   *  steps play on their own, is about how long each takes, for the map to keep time with them. */
+  onStep: (answer: Answer | null, pass: Pass | null, step: Step | null, pace?: number, streaming?: boolean) => void = () => {};
+  private pace: number | undefined;
+  private streaming = false; // a whole answer coming in a token at a time
 
-  constructor(private model: string, layers: number, heads: number) {
-    this.attention = new AttentionPane(layers, heads);
-    this.seg("#sheet-tabs", (b) => this.tab(b.dataset.tab!));
-    $("#t-diff").addEventListener("click", () => this.compare(!this.diff));
+  constructor(private model: string) {
+    this.width();
+    const speed = $<HTMLInputElement>("#t-speed");
+    try { speed.value = localStorage.getItem("loupe-rate") ?? speed.value; } catch { /* storage off */ }
+    const setSpeed = () => {
+      this.speed = Number(speed.value);
+      speed.style.setProperty("--v", `${100 * this.speed}%`);
+      const r = this.rate;
+      $("#t-speed-value").textContent = r >= 0.995 ? "1×" : `${r >= 0.01 ? r.toFixed(2).replace(/0$/, "") : r.toPrecision(1)}×`;
+      try { localStorage.setItem("loupe-rate", speed.value); } catch { /* storage off */ } };
+    speed.addEventListener("input", setSpeed);
+    speed.addEventListener("keydown", (e) => e.stopPropagation()); // its arrows move it, not the pass
+    setSpeed();
     $("#session-save").addEventListener("click", () => this.save());
     $("#session-open").addEventListener("click", () => $("#session-file").click());
-    $("#session-file").addEventListener("change", () => this.open());
+    $("#session-file").addEventListener("change", () => this.openSession());
     // A session opened on another model reloads the page; its conversation waits here.
     const waiting = sessionStorage.getItem("loupe-conversation");
-    if (waiting) { sessionStorage.removeItem("loupe-conversation"); setTimeout(() => { this.show(true); this.restore(JSON.parse(waiting)); }); }
-    $("#chat-open").addEventListener("click", () => this.show(true));
+    if (waiting) { sessionStorage.removeItem("loupe-conversation"); setTimeout(() => { this.start(); this.restore(JSON.parse(waiting)); }); }
+    $("#start").addEventListener("click", () => this.start());
+    $("#chat-toggle").addEventListener("click", () => this.show(!this.shown));
+    addEventListener("keydown", (e) => { if (e.key === "Escape" && this.shown && !this.menu.shown && this.panel.contains(document.activeElement)) { this.show(false); e.stopPropagation(); } }, true);
+    addEventListener("resize", () => this.size());
+    new ResizeObserver(() => this.size()).observe(this.input);
+    new MutationObserver(() => this.size()).observe(this.log, { childList: true, subtree: true });
     $("#chat-clear").addEventListener("click", () => { this.menu.show(false); this.clear(); });
-    $("#chat-options").addEventListener("click", () => this.menu.show(!this.menu.shown));
-    this.seg("#chat-length", (b) => { this.tokens = Number(b.dataset.n); });
+    $("#chat-options").addEventListener("click", () => { this.menu.show(!this.menu.shown); this.size(); });
+    this.menu.onToggle = () => requestAnimationFrame(() => this.size());
+    const length = $<HTMLInputElement>("#chat-length");
+    length.addEventListener("change", () => { this.tokens = Math.max(1, Math.round(Number(length.value) || 64)); length.value = String(this.tokens); });
+    length.addEventListener("keydown", (e) => e.stopPropagation());
     this.grains();
-    this.sheet.onToggle = (on) => this.toggled(on);
     $("#chat-form").addEventListener("submit", (e) => { e.preventDefault(); this.send(); });
     this.input.addEventListener("input", () => this.fit());
     this.input.addEventListener("keydown", (e) => {
@@ -100,7 +118,7 @@ export class Chat {
     $("#t-where").addEventListener("click", () => { if (this.back !== null) { this.back = null; this.render(); } });
     addEventListener("resize", () => this.drawTimeline());
     addEventListener("keydown", (e) => {
-      if (this.transport.hidden || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.metaKey || e.ctrlKey) return;
+      if (!this.answer?.event || this.transport.hidden || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.metaKey || e.ctrlKey) return;
       if (e.key === "ArrowRight") {
         if (this.back === null) this.step();
         else this.look(this.back + 1);
@@ -113,16 +131,6 @@ export class Chat {
       e.preventDefault();
       e.stopImmediatePropagation();
     });
-  }
-
-  /** A segmented control: one button on at a time. */
-  private seg(sel: string, pick: (b: HTMLButtonElement) => void): void {
-    const buttons = document.querySelectorAll<HTMLButtonElement>(`${sel} button`);
-    buttons.forEach((b) => b.addEventListener("click", () => {
-      buttons.forEach((x) => x.classList.toggle("on", x === b));
-      b.blur(); // arrow keys step the answer, not this control
-      pick(b);
-    }));
   }
 
   /** How far a step goes: only the choice made shows, and a click on it opens the others out beside it. */
@@ -146,50 +154,62 @@ export class Chat {
     $<HTMLButtonElement>("#chat-form .send").disabled = !this.input.value.trim() || this.busy;
   }
 
-  /** Open the sheet, grown out of the dock, or fold it back; the answer and its stepping bar stay either way. */
-  show(on: boolean): void { this.sheet.show(on); }
-
-  /** However the sheet opened or closed (here, Escape, a click on the map): make room for it, or give it back. */
-  private toggled(on: boolean): void {
-    document.body.classList.toggle("talking", on);
-    dispatchEvent(new Event("resize")); // the free space beside the sheet changed
-    if (on) { if (this.tabName === "talk") this.input.focus(); this.render(); }
+  /** The start button gives way to the stepping bar, and the conversation opens beside the map. */
+  private start(): void {
+    this.started = true;
+    $("#start").hidden = true;
+    this.render();
+    this.show(true);
   }
 
-  /** The model was edited elsewhere: show the paused pass as it now stands, and what the edits change. */
+  private get shown(): boolean { return document.body.classList.contains("talking"); }
+
+  /** Widen the conversation button into the conversation, or narrow it back; the map makes room either way. */
+  show(on: boolean): void {
+    if (on === this.shown) return;
+    document.body.classList.toggle("talking", on);
+    $("#chat-toggle").classList.toggle("on", on);
+    if (!on) this.menu.show(false);
+    this.size();
+    dispatchEvent(new Event("resize")); // the free space beside it changed
+    if (on) { this.input.focus({ preventScroll: true }); this.render(); }
+  }
+
+  /** The conversation's height: as tall as what it holds, up to the screen's, eased as it grows. */
+  private size(): void {
+    if (!this.shown) return;
+    const range = document.createRange();
+    range.selectNodeContents(this.log);
+    const head = $(".chat-body .sheet-head").offsetHeight, form = $("#chat-form").offsetHeight + 12;
+    let want = head + Math.ceil(range.getBoundingClientRect().height) + 28 + form;
+    const menu = $("#chat-menu");
+    if (!menu.hidden) want = Math.max(want, menu.offsetHeight + 12); // room for the settings while they are open
+    this.panel.style.setProperty("--chat-h", `${Math.min(innerHeight - 24, Math.max(200, want))}px`);
+  }
+
+  /** The sidebar's width, dragged from its left edge and kept for next time. */
+  private width(): void {
+    const edge = $("#chat-edge"), root = document.documentElement.style;
+    try { const w = localStorage.getItem("loupe-sheet"); if (w) root.setProperty("--sheet", w); } catch { /* storage off */ }
+    edge.addEventListener("pointerdown", (down) => {
+      edge.setPointerCapture(down.pointerId);
+      document.body.classList.add("resizing");
+      const move = (e: PointerEvent) => {
+        root.setProperty("--sheet", `${Math.round(Math.min(Math.max(260, innerWidth - 12 - e.clientX), 0.6 * innerWidth))}px`);
+        dispatchEvent(new Event("resize"));
+      };
+      edge.addEventListener("pointermove", move);
+      edge.addEventListener("pointerup", () => {
+        edge.removeEventListener("pointermove", move);
+        document.body.classList.remove("resizing");
+        try { localStorage.setItem("loupe-sheet", root.getPropertyValue("--sheet")); } catch { /* storage off */ }
+      }, { once: true });
+    });
+  }
+
+  /** The model was edited elsewhere: show the paused pass as it now stands. */
   async refresh(): Promise<void> {
     if (this.answer?.event && !this.busy) await this.fetch();
-    if (this.diff) await this.compare(true);
-  }
-
-  private tab(name: string): void {
-    const talk = name === "talk";
-    this.tabName = name;
-    this.log.hidden = $("#chat-form").hidden = !talk;
-    $("#attention-pane").hidden = name !== "attention";
-    $("#word-pane").hidden = name !== "word";
-    document.body.classList.toggle("wide", !talk);
-    dispatchEvent(new Event("resize")); // the free space beside the sheet changed
-    if (name === "word") $<HTMLInputElement>("#word").focus();
-    this.onTab(name === "word");
-    this.attention.refresh(this.answer);
-    this.lens.refresh(this.answer);
-  }
-
-  /** Show (or hide) what the edits made since the last token change in it: rerun it and compare. */
-  private async compare(on: boolean): Promise<void> {
-    $("#t-diff").classList.toggle("on", on);
-    if (!on) { this.diff = null; this.onDiff(null); this.renderContext(); return; }
-    const r = await fetch("/api/diff");
-    if (!r.ok) {
-      this.diff = null;
-      $("#t-diff").classList.remove("on");
-      this.renderContext((await r.json()).detail);
-      return;
-    }
-    this.diff = await r.json();
-    this.onDiff(this.diff);
-    this.renderContext();
   }
 
   /** Download the model, its edits and the conversation as a file to open again later or elsewhere. */
@@ -206,7 +226,7 @@ export class Chat {
   }
 
   /** Open a session file: the server opens its model and replays its edits; the conversation comes back here. */
-  private async open(): Promise<void> {
+  private async openSession(): Promise<void> {
     const input = $<HTMLInputElement>("#session-file"), file = input.files?.[0];
     input.value = "";
     this.menu.show(false);
@@ -289,7 +309,6 @@ export class Chat {
     if (this.busy || !this.answer?.event || this.answer.event.kind === "done") return false;
     this.busy = true;
     this.back = null;
-    if (this.diff) this.compare(false); // it was about the token before this step
     try {
       await tool("step", args);
       await this.fetch();
@@ -302,7 +321,65 @@ export class Chat {
     return (this.answer as Answer | null)?.event?.kind !== "done"; // fetch replaced it
   }
 
-  private step(): Promise<boolean> { return this.go({ until: this.grain }); }
+  /** One step at the chosen size. The whole answer goes a token at a time, so it streams in and each token's pass
+   *  runs through the map; pressing again stops it. */
+  private step(): Promise<boolean> {
+    if (this.playing && this.grain === "answer") { this.playing = false; return Promise.resolve(false); }
+    this.onGo();
+    if (this.grain !== "answer") return this.go({ until: this.grain });
+    return this.run();
+  }
+
+  /** Playback speed as a share of real time (the model's own pace): 1 at the slider's right end, a ten-thousandth
+   *  at its left, evenly spaced in between on a log scale. */
+  get rate(): number { return 10 ** (-4 * (1 - this.speed)); }
+
+  /** Play: a clock runs through the answer at `rate` times real time, and the pass is run on to the last stop of
+   *  the step size the clock has passed. When the clock outruns the page, stops are skipped rather than queued,
+   *  so the answer keeps to the clock at any speed; the slider acts at once, even mid-play. The whole answer is
+   *  played a token at a time. */
+  private async run(): Promise<boolean> {
+    const kinds = (STOPS_OF[this.grain === "answer" ? "token" : this.grain]);
+    this.playing = true;
+    this.streaming = this.grain === "answer";
+    $("#t-play").classList.add("playing");
+    let clock = this.now(), last = performance.now(), took = 0;
+    while (this.playing) {
+      const a = this.answer;
+      if (!a?.event || !a.record || a.event.kind === "done") break;
+      const L = a.record.order.length, span = 4 * L + 2; // positions in a pass: embedding 0, stops, token 4L + 1
+      const speed = (this.rate * span) / (1000 * (a.seconds ?? 0.15)); // positions per ms
+      const t = performance.now();
+      clock = Math.min(clock + (t - last) * speed, this.now() + span); // never more than a pass behind
+      last = t;
+      // The stops of this step size after now, in this pass and into the next.
+      const now = this.now(), ahead: number[] = [];
+      for (let q = now + 1; q <= now + span; q++) if (kinds.has(kindAt(q % span, L))) ahead.push(q);
+      if (!ahead.length || clock < ahead[0]) {
+        // Not there yet: wait, a little at a time so the slider counts at once.
+        await new Promise((r) => setTimeout(r, Math.min(40, ahead.length ? (ahead[0] - clock) / speed : 40)));
+        continue;
+      }
+      // The furthest stop the clock has passed, but not past this pass's token: a new pass starts from there.
+      const end = now - (now % span) + 4 * L + 1, target = Math.min(ahead.filter((q) => q <= clock).at(-1)!, now < end ? end : end + span);
+      const next = ahead.find((q) => q > target);
+      // The map's animations get about as long as the page will wait before the next stop.
+      this.pace = Math.min(20000, Math.max(80, took, next === undefined ? took : (next - Math.max(clock, target)) / speed + took));
+      const began = performance.now();
+      const q = target % span;
+      const ok = q === 4 * L + 1 ? await this.go({ until: "token" }) : q === 0 ? await this.go({ until: "op" })
+        : await this.go({ to: { index: Math.floor((q - 1) / 4), kind: STOPS[(q - 1) % 4] } });
+      if (!ok) break;
+      took = 0.7 * took + 0.3 * (performance.now() - began);
+      if (target >= span) clock -= span; // into the next pass: the clock counts from its start
+    }
+    this.playing = false;
+    this.pace = undefined;
+    this.streaming = false;
+    this.renderContext(); // paused: the strip of heads or neurons, if this stop has one
+    $("#t-play").classList.remove("playing");
+    return false;
+  }
 
   /** Where the pass is paused, on the timeline. */
   private now(): number { const a = this.answer; return a?.event && a.record ? posOf(a.event, a.record.order.length) : 0; }
@@ -325,11 +402,8 @@ export class Chat {
 
   private async play(): Promise<void> {
     if (this.playing) { this.playing = false; return; }
-    this.playing = true;
-    $("#t-play").classList.add("playing");
-    while (this.playing && (await this.step())) await new Promise((r) => setTimeout(r, this.grain === "answer" ? 0 : 320));
-    this.playing = false;
-    $("#t-play").classList.remove("playing");
+    this.onGo();
+    await this.run();
   }
 
   /** Heads and neurons at their stops: silence them, or pick whose attention shades the conversation. */
@@ -344,7 +418,7 @@ export class Chat {
     let units: number[] = [];
     if (t.dataset.h !== undefined) {
       const h = Number(t.dataset.h);
-      if (e.kind !== "heads") { this.head = h; this.attention.pick(e.layer!, h); this.render(); return; }
+      if (e.kind !== "heads") { this.head = h; this.onHead(e.layer!, h, true); this.render(); return; }
       units = [h];
     } else if (t.dataset.silence !== undefined && e.kind === "neurons") {
       const v = unpack(this.answer!.record!.neurons[String(e.index)]);
@@ -366,7 +440,13 @@ export class Chat {
     const a = this.answer;
     if (!a?.event || !a.record) {
       if (!this.log.childElementCount) this.log.innerHTML = `<p class="empty">Ask something. The answer then waits inside the model, and you step it forward from the bar below: by heads, attention, neurons, layer, token or the whole answer. Whatever you change while it waits acts on what runs next.</p>`;
-      this.transport.hidden = true;
+      // Started but nothing asked yet: the bar waits, its controls off.
+      this.transport.hidden = !this.started;
+      this.transport.classList.add("waiting");
+      $("#t-where").textContent = "Send a message to begin";
+      $("#t-lens").textContent = "";
+      $<HTMLButtonElement>("#t-step").disabled = $<HTMLButtonElement>("#t-play").disabled = true;
+      this.renderContext();
       this.onStep(null, null, null);
       return;
     }
@@ -376,6 +456,7 @@ export class Chat {
       : { kind: STOPS[(this.back - 1) % 4], index: Math.floor((this.back - 1) / 4), layer: r.order[Math.floor((this.back - 1) / 4)] };
     const ended = e.kind === "token" || e.kind === "done", made = live.kind === "token" || live.kind === "done";
     this.transport.hidden = false;
+    this.transport.classList.remove("waiting");
     // The conversation as the model's tokens; the one being read is ringed.
     const reading = a.tokens.length - 1 - (made ? 1 : 0);
     this.log.innerHTML = a.tokens.map(([t, special], i) =>
@@ -396,11 +477,9 @@ export class Chat {
     $<HTMLButtonElement>("#t-step").disabled = $<HTMLButtonElement>("#t-play").disabled = live.kind === "done";
     this.renderContext();
     this.drawTimeline();
-    if (e.kind === "heads" || e.kind === "attention") this.attention.follow(e.layer, head >= 0 ? head : this.strongest(e));
-    this.attention.refresh(a);
-    this.lens.refresh(a);
+    if ((e.kind === "heads" || e.kind === "attention") && e.layer !== null) this.onHead(e.layer, head >= 0 ? head : this.strongest(e), false);
     const step: Step = { index: e.kind === "embedding" ? -1 : ended ? L : e.index, sub: SUB[e.kind] };
-    this.onStep(a, r, step);
+    this.onStep(a, r, step, this.pace, this.streaming);
   }
 
   /** At attention, shade the conversation by how much one head (the strongest unless picked) read each token. */
@@ -425,19 +504,12 @@ export class Chat {
     return v.indexOf(Math.max(...v));
   }
 
-  /** The strip at the top of the bar: what the edits changed, while compared; else, at stops where something can be
-   *  changed, the heads or the neurons. `problem` explains why a comparison could not be made. */
-  private renderContext(problem?: string): void {
+  /** The strip at the top of the bar, at stops where something can be changed: the heads, or the neurons. */
+  private renderContext(): void {
     const box = $("#context"), fold = (open: boolean) => $("#context-fold").classList.toggle("open", open); // it slides open above the timeline
-    if (problem || this.diff) {
-      fold(true);
-      if (problem) { box.innerHTML = `<span class="label">${escape(problem)}</span>`; return; }
-      const d = this.diff!, [b] = d.before, [f] = d.after;
-      const same = d.kl < 1e-4;
-      box.innerHTML = `<span class="label">After “${escape(shown(d.reads))}”: ${same ? "no change since" : `<b>${escape(shown(b[0]))}</b> ${pct(b[1])} → <b>${escape(shown(f[0]))}</b> ${pct(f[1])}, divergence ${d.kl.toPrecision(2)}${d.first_changed_layer !== null ? `, first changed at layer ${d.first_changed_layer}` : ""}`}</span><canvas title="How much the stream changed after each layer"></canvas>`;
-      this.drawStream(box.querySelector("canvas")!, d.stream);
-      return;
-    }
+    // Heads and neurons to click are for a paused pass: while it plays the strip stays shut, rather than open and
+    // close at every stop half way through its slide.
+    if (this.playing) { fold(false); return; }
     const a = this.answer, e = this.back === null ? a?.event : undefined; // nothing to change in the past
     const heads = e && (e.kind === "heads" || e.kind === "attention") ? a?.record?.heads[String(e.index)] : undefined;
     const scope = `<div class="seg small"><button data-scope="pass" class="${this.scope === "pass" ? "on" : ""}" title="Only the pass paused now">This pass</button><button data-scope="edit" class="${this.scope === "edit" ? "on" : ""}" title="Edit the model: every pass from now on">From now on</button></div>`;
@@ -452,19 +524,6 @@ export class Chat {
       box.innerHTML = `<span class="label">Neurons of layer ${e.layer}</span><button class="btn" data-silence>Silence the 20 strongest</button>${scope}`;
       fold(true);
     } else fold(false);
-  }
-
-  /** One bar per layer: how much the edits changed the stream after it, relative to its size. */
-  private drawStream(c: HTMLCanvasElement, stream: { layer: number; change: number }[]): void {
-    const dpr = Math.min(devicePixelRatio, 2), W = c.clientWidth, H = c.clientHeight;
-    c.width = W * dpr; c.height = H * dpr;
-    const g = c.getContext("2d")!, top = Math.max(0.05, ...stream.map((s) => s.change)), w = W / Math.max(1, stream.length);
-    g.scale(dpr, dpr);
-    stream.forEach((s, i) => {
-      const k = Math.min(1, s.change / top), h = Math.max(1, k * (H - 2));
-      g.fillStyle = s.change > 0.01 ? heatCss(0.3 + 0.7 * k) : "rgba(255,255,255,0.18)";
-      g.fillRect(i * w + 0.5, H - h, Math.max(1, w - 1), h);
-    });
   }
 
   private posAt(e: MouseEvent): number {

@@ -156,7 +156,7 @@ export class Editor {
       <div class="seg small ops">${ops.map((o) => `<button data-op="${o}" class="${o === this.op ? "on" : ""}">${o[0].toUpperCase()}${o.slice(1)}</button>`).join("")}</div>
       <label class="value" title="Type a value, or drag here: right or up for more, Shift for finer"><span>${verb}</span><input type="number" step="any" value="${Number.isFinite(this.value) ? +this.value.toPrecision(4) : ""}"></label>
       ${PRESETS[this.op].length ? `<div class="presets">${PRESETS[this.op].map((v) => `<button data-preset="${v}">${this.op === "scale" ? "×" : ""}${v === 0.5 ? "½" : String(v).replace("-", "−")}</button>`).join("")}</div>` : ""}
-      <div class="actions"><button class="btn" data-undo title="Undo the latest edit (⌘Z)">Undo</button><button class="btn primary" data-apply>Apply<kbd>⏎</kbd></button></div>
+      <div class="actions"><button class="btn" data-undo>Undo</button><button class="btn primary" data-apply>Apply<kbd>⏎</kbd></button></div>
       <p class="done muted" hidden></p>`;
   }
 

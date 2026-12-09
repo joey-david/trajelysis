@@ -46,6 +46,8 @@ export function layerParts(layout: Layout, layer: number): Parts {
 }
 
 const centre = (r: Rect, g: number): At => ({ x: r.x + r.w / 2, y: r.y + r.h / 2, g });
+/** A matrix's rectangle on the map (its first piece; only embeddings wrap into more). */
+const matrixRect = (p: Placed): Rect => { const [w, h] = pieceSize(p, p.pieces[0]); return { x: p.pieces[0].x, y: p.pieces[0].y, w, h }; };
 const HEADS = 64, NEURONS = 256; // the most units a hop fans out to (every head, in practice)
 const KEEP = 0.03; // and only those at least this share of the strongest
 const LINKS = 8; // the stream entries drawn per unit: those it read or wrote most
@@ -90,7 +92,15 @@ export class Targets {
     type Station = { step: Step } & ({ units: Unit[] } | { stream: (dim?: number) => At } | { at: At });
     const strongest = (v: Float32Array | undefined, most: number) => {
       if (!v) return [];
-      const idx = Array.from(v.keys()).sort((i, j) => Math.abs(v[j]) - Math.abs(v[i])).slice(0, most), top = Math.abs(v[idx[0]]) || 1;
+      // The `most` largest by size: find the cut with a native sort of the sizes, then order only those above it.
+      const mags = new Float32Array(v.length);
+      for (let i = 0; i < v.length; i++) mags[i] = v[i] < 0 ? -v[i] : v[i];
+      const cut = most >= v.length ? 0 : mags.slice().sort()[v.length - most];
+      const idx: number[] = [];
+      for (let i = 0; i < v.length; i++) if (mags[i] >= cut) idx.push(i);
+      idx.sort((i, j) => mags[j] - mags[i]);
+      idx.length = Math.min(idx.length, most);
+      const top = mags[idx[0]] || 1;
       return idx.map((i) => ({ i, w: Math.abs(v[i]) / top })).filter((u) => u.w >= KEEP);
     };
     const matrix = (layer: number, roles: string[]) => {
@@ -105,7 +115,7 @@ export class Targets {
       return { x: x + w / 2, y: y + h / 2, g: p.group };
     };
     const units = (step: Step, p: Placed | undefined, top: { i: number; w: number }[], fallback: Rect | undefined, g: number): Station[] => {
-      if (!p || !top.length) return fallback ? [{ step, at: centre(fallback, g) }] : [];
+      if (!p || !top.length) return p ? [{ step, at: centre(matrixRect(p), p.group) }] : fallback ? [{ step, at: centre(fallback, g) }] : [];
       const reads = p.node.role !== "o" && p.node.role !== "down"; // q, gate and up read the stream; o and down write it
       return [{ step, units: top.map(({ i, w }) => {
         const found = activity.peaks(p, i, LINKS);
@@ -135,8 +145,10 @@ export class Targets {
       if (sub === 0) return [...stream(at(-1), parts.norms.in, parts.inNorm, g), ...units(at(0), matrix(layer, ["q"]), heads, parts.attention, g)];
       if (sub === 1) return [...units(at(1), matrix(layer, ["o"]), heads, undefined, g), ...stream(at(1), parts.norms.mid, parts.midNorm, g)];
       if (sub === 2) return units(at(2), matrix(layer, ["gate", "gate_up", "up"]), neurons, parts.mlp, g);
-      const b = parts.block;
-      return [...units(at(3), matrix(layer, ["down"]), neurons, undefined, g), ...(b ? [{ step: at(3), at: { x: b.x + b.w, y: b.y + b.h / 2, g } }] : [])];
+      // The layer's exit: beside down, on down's own card (in the tower each step of a layer is a card of its own).
+      const down = matrix(layer, ["down"]), d = down && matrixRect(down), b = parts.block;
+      const exit = d ? { x: d.x + d.w, y: d.y + d.h / 2, g: down!.group } : b ? { x: b.x + b.w, y: b.y + b.h / 2, g } : null;
+      return [...units(at(3), down, neurons, undefined, g), ...(exit ? [{ step: at(3), at: exit }] : [])];
     };
     const path: Station[] = [];
     path.push(...stations(from.index, from.sub).slice(-1)); // where the pass stood

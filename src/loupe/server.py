@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from loupe.concept import lookup
 from loupe.session import Session
 from loupe.tiles import TILE
-from loupe.probes import attention_grid, pass_diff, word_lens
+from loupe.probes import attention_grid, attribution, word_lens
 from loupe.tools import TOOLS, Context, call, guide, open_session, save_session
 
 STATIC = Path(__file__).parent / "static"
@@ -133,12 +133,6 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
 
-    @app.get("/api/diff")
-    def get_diff() -> dict:
-        """compare_pass with every layer's changes, to light the map."""
-        s = ctx.session
-        return probe(pass_diff, s.live, s.stepper.ids, s.stepper.history)
-
     @app.get("/api/attention")
     def get_attention(layer: int, head: int) -> dict:
         s = ctx.session
@@ -148,6 +142,12 @@ def create_app(ref: str, revision: str | None = None, cache: Path | None = None,
     def get_word_lens(text: str) -> dict:
         s = ctx.session
         return probe(word_lens, s.live, s.stepper.ids, s.stepper.history, text)
+
+    @app.get("/api/attribution")
+    def get_attribution() -> dict:
+        """The attribution tool with every head's and neuron's share, to light the map."""
+        s = ctx.session
+        return probe(attribution, s.live, s.stepper.ids, s.stepper.history)
 
     @app.get("/api/session")
     def get_session() -> dict:

@@ -11,8 +11,11 @@ import { layerOf } from "./targets";
 export interface Packed { shape: number[]; data: string }
 
 export function unpack(p: Packed): Float32Array {
-  const half = new Uint16Array(Uint8Array.from(atob(p.data), (c) => c.charCodeAt(0)).buffer);
-  return Float32Array.from(half, halfToFloat);
+  const text = atob(p.data), bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+  const half = new Uint16Array(bytes.buffer), out = new Float32Array(half.length);
+  for (let i = 0; i < half.length; i++) out[i] = HALF[half[i]];
+  return out;
 }
 
 /** Matplotlib's inferno, sampled at tenths: dark violet for weak, through red and orange, to pale yellow. */
@@ -30,7 +33,12 @@ export const heatCss = (t: number, a = 1) => `rgba(${heat(t).join(",")},${a})`;
 interface Scale { lo: number; hi: number }
 const quantile = (sorted: Float32Array, q: number) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
 function scaleOf(values: Float32Array[], floor: number): Scale {
-  const mags = Float32Array.from(values.flatMap((a) => Array.from(a, Math.abs))).sort();
+  // Magnitudes of at most about 16k values, evenly spread: quantiles need no more, and sorting all is slow.
+  const n = values.reduce((t, a) => t + a.length, 0), stride = Math.max(1, Math.ceil(n / 16384));
+  const mags = new Float32Array(Math.ceil(n / stride));
+  let k = 0, i = 0;
+  for (const a of values) for (let j = 0; j < a.length; j++, i++) if (i % stride === 0) mags[k++] = Math.abs(a[j]);
+  mags.subarray(0, k).sort();
   const lo = Math.max(quantile(mags, floor), 1e-6), hi = quantile(mags, 0.998);
   return { lo, hi: Math.max(hi, lo * 1.5) };
 }
@@ -71,7 +79,8 @@ export class Activity {
   private sub = 3; // and how far into it
   private full = { heads: new Map<number, Float32Array>(), neurons: new Map<number, Float32Array>() }; // where the pass stands
   private source = new Map<Float32Array, string>(); // which run of the pass each array is, so a texture is remade only when it changes
-  private decoded = new WeakMap<Packed, Float32Array>();
+  private decoded = new Map<string, Float32Array>(); // by the packed text: each step's record repeats the earlier layers
+  private flows = new Map<string, { data: Uint8Array; rows: number; cols: number } | null>(); // the current flow maps, decoded
   private scaled: Step | null = null;
   private ids = 0; // bumped whenever the colour scale or the flow maps change
 
@@ -112,11 +121,11 @@ export class Activity {
   /** A stepped pass as it stood at `step`: the point it is paused at, or an earlier one looked back at. It is
    *  lit only as far as `shown`, an earlier point the step's pulse has reached, but coloured on the scale of `step`.
    *  Sub -1 is a layer's stream read before attention. */
-  setPass(pass: Pass, step: Step, shown: Step = step): void {
+  setPass(pass: Pass, step: Step, shown: Step = step, keep = false): void {
     const indices = (rec: object) => Object.keys(rec).map(Number).sort((a, b) => a - b);
     const decode = (p: Packed, name: string) => {
-      let v = this.decoded.get(p);
-      if (!v) { v = unpack(p); this.decoded.set(p, v); this.source.set(v, `${this.ids}:${name}`); }
+      let v = this.decoded.get(p.data);
+      if (!v) { v = unpack(p); this.decoded.set(p.data, v); this.source.set(v, `${this.ids}:${name}`); }
       return v;
     };
     const upTo = (s: Step) => {
@@ -132,16 +141,16 @@ export class Activity {
       this.scaled = step;
       this.ids++;
       this.source = new Map();
-      this.decoded = new WeakMap();
+      this.decoded = new Map();
       const at = upTo(step);
       this.full = { heads: at.heads, neurons: at.neurons };
       this.scales = { neurons: scaleOf([...at.neurons.values()], 0.75), heads: scaleOf([...at.heads.values()], 0.2) };
     }
+    // `keep`: what the pass has not reached yet keeps the light it had (the last token's, while an answer streams).
     const lit = upTo(shown), ran = lit.ran;
-    this.heads = lit.heads;
-    this.neurons = lit.neurons;
-    this.resid = new Map();
-    this.finalOut = null;
+    this.heads = keep ? new Map([...this.heads, ...lit.heads]) : lit.heads;
+    this.neurons = keep ? new Map([...this.neurons, ...lit.neurons]) : lit.neurons;
+    if (!keep) { this.resid = new Map(); this.finalOut = null; }
     for (const i of indices(pass.resid)) {
       const r = pass.resid[String(i)], get = (p: Packed | undefined, sub: number, name: string) => (p && ran(i, sub) ? decode(p, `${name}${i}`) : undefined);
       if (!ran(i, -1)) continue;
@@ -185,21 +194,29 @@ export class Activity {
     const units = NEURON_ROLES.has(role) ? this.neurons.get(layer) : HEAD_ROLES.has(role) ? this.heads.get(layer) : undefined;
     if (units && p.groups) {
       const scale = NEURON_ROLES.has(role) ? this.scales.neurons : this.scales.heads, n = p.groups.count, key = this.keyOf(units, "units");
-      const data = Uint8Array.from({ length: n }, (_, k) => Math.round(255 * level(units[k % units.length], scale))); // gate_up: gate rows, then up
-      return p.groups.axis === 0 ? { key, data, rows: n, cols: 1, alpha } : { key, data, rows: 1, cols: n, alpha };
+      // The bytes are made only when the scene makes a texture, which is when the key changes (gate_up: gate rows, then up).
+      const data = () => Uint8Array.from({ length: n }, (_, k) => Math.round(255 * level(units[k % units.length], scale)));
+      return p.groups.axis === 0 ? { key, get data() { return data(); }, rows: n, cols: 1, alpha } : { key, get data() { return data(); }, rows: 1, cols: n, alpha };
     }
     if (p.node.kind === "norm") {
       const v = this.streamAt(p);
       if (!v) return null;
-      const s = scaleOf([v], 0.5);
-      return { key: this.keyOf(v, "stream"), data: Uint8Array.from(v, (x) => Math.round(255 * level(x, s))), rows: 1, cols: v.length, alpha };
+      const data = () => { const s = scaleOf([v], 0.5); return Uint8Array.from(v, (x) => Math.round(255 * level(x, s))); };
+      return { key: this.keyOf(v, "stream"), get data() { return data(); }, rows: 1, cols: v.length, alpha };
     }
     return null;
   }
 
   /** A matrix's flow map laid out as the tensor is stored (rows × cols of cells), if its layer's has come. */
   private flowOf(p: Placed): { data: Uint8Array; rows: number; cols: number } | null {
-    const flow = this.flow?.layer === layerOf(p.node.path) ? Object.values(this.flow.maps).find((f) => f.path === p.node.path) : undefined;
+    if (this.flow?.layer !== layerOf(p.node.path)) return null;
+    const key = `${this.flow.id}:${p.node.path}`; // decoded once per flow map, not every frame
+    if (!this.flows.has(key)) { if (this.flows.size > 64) this.flows.clear(); this.flows.set(key, this.readFlow(p)); }
+    return this.flows.get(key)!;
+  }
+
+  private readFlow(p: Placed): { data: Uint8Array; rows: number; cols: number } | null {
+    const flow = Object.values(this.flow!.maps).find((f) => f.path === p.node.path);
     if (!flow) return null;
     const [o, i] = flow.shape, raw = Uint8Array.from(atob(flow.data), (c) => c.charCodeAt(0));
     if (p.node.in_axis !== 0) return { data: raw, rows: o, cols: i };
@@ -280,6 +297,9 @@ export class Activity {
     return { attention: diff(r.mid, r.in) / (norm(r.in) || 1), mlp: r.out ? diff(r.out, r.mid) / (norm(r.mid) || 1) : 0 };
   }
 }
+
+/** Every float16 bit pattern as a number, for decoding. */
+const HALF = Float32Array.from({ length: 65536 }, (_, h) => halfToFloat(h));
 
 export function halfToFloat(h: number): number {
   const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;

@@ -8,6 +8,9 @@ import { type Layout, type Piece, type Placed, cellAt } from "./layout";
 import { type Rect, View } from "./view";
 
 const FOV = 30;
+const MORPH = 1300; // ms to lay the tower flat or stand it up
+
+export type Viewpoint = { mode: "2d"; cx: number; cy: number; s: number } | { mode: "3d"; target: THREE.Vector3; position: THREE.Vector3 };
 const AZ = (-50 * Math.PI) / 180; // the stack is seen from the front-left...
 const EL = (20 * Math.PI) / 180; // ...and a little above
 
@@ -40,7 +43,8 @@ export class Space {
   width = 1;
   height = 1;
   private morph: { from: Pose; to: Pose; up: boolean; start: number } | null = null;
-  private tween: { from: THREE.Vector3; to: THREE.Vector3; d0: number; d1: number; start: number } | null = null;
+  private tween: { from: THREE.Vector3; to: THREE.Vector3; d0: number; d1: number; start: number; dirs?: [THREE.Vector3, THREE.Vector3] } | null = null;
+  private chase: { to: THREE.Vector3; d: number } | null = null; // drifting after a stepped pass
   private ray = new THREE.Raycaster();
   private v = new THREE.Vector3();
 
@@ -85,16 +89,23 @@ export class Space {
       this.lookDown();
       return moving;
     }
+    if (this.chase) { // ease towards it at a steady rate, so a newer target bends the drift instead of restarting it
+      const a = 1 - Math.exp(-dt * 3), dir = this.camera.position.clone().sub(this.controls.target).normalize();
+      const d = this.camera.position.distanceTo(this.controls.target), d1 = Math.exp(Math.log(d) + (Math.log(this.chase.d) - Math.log(d)) * a);
+      this.controls.target.lerp(this.chase.to, a);
+      this.camera.position.copy(this.controls.target).addScaledVector(dir, d1);
+      if (this.controls.target.distanceTo(this.chase.to) < 1e-3 * d && Math.abs(d1 - this.chase.d) < 1e-3 * d) this.chase = null;
+    }
     if (this.tween) {
       const k = Math.min(1, (performance.now() - this.tween.start) / 900), e = ease(k);
-      const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+      const dir = this.tween.dirs ? this.tween.dirs[0].clone().lerp(this.tween.dirs[1], e).normalize() : this.camera.position.clone().sub(this.controls.target).normalize();
       this.controls.target.lerpVectors(this.tween.from, this.tween.to, e);
       this.camera.position.copy(this.controls.target).addScaledVector(dir, Math.exp(Math.log(this.tween.d0) * (1 - e) + Math.log(this.tween.d1) * e));
       if (k >= 1) this.tween = null;
     }
     const moved = this.controls.update();
     this.clip(this.camera.position.distanceTo(this.controls.target));
-    return moved || this.tween !== null;
+    return moved || this.tween !== null || this.chase !== null;
   }
 
   private lookDown(): void {
@@ -158,8 +169,18 @@ export class Space {
     else if (this.mode === "3d") this.to2D();
   }
 
+  /** Turn a switch still under way back the way it came, from where it has got to (the easing is symmetric, so
+   *  running it backwards from the mirrored time keeps every pose continuous). True if there was one to turn. */
+  private reverse(up: boolean): boolean {
+    const m = this.morph;
+    if (!m || m.up === up) return !!m;
+    const k = Math.min(1, (performance.now() - m.start) / MORPH);
+    this.morph = { from: m.to, to: m.from, up, start: performance.now() - (1 - k) * MORPH };
+    return true;
+  }
+
   to3D(): void {
-    if (this.mode !== "2d") return;
+    if (this.reverse(true) || this.mode !== "2d") return;
     const v = this.view, dist = this.focal / v.s;
     const from: Pose = { x: v.cx, y: v.cy, g: this.groupAt(v.cx, v.cy), dist, az: 0, el: 0 };
     let to: Pose = { ...from, az: AZ, el: EL };
@@ -173,7 +194,7 @@ export class Space {
 
   /** Lay the tower flat; `onto` is a map rectangle to land framing (else where the camera looks, or the whole map). */
   to2D(onto?: Rect): void {
-    if (this.mode !== "3d") return;
+    if (this.reverse(false) || this.mode !== "3d") return;
     this.tween = null;
     this.controls.enabled = false;
     const c = this.camera.position.clone().sub(this.controls.target), dist = c.length();
@@ -188,7 +209,7 @@ export class Space {
 
   private stepMorph(): boolean {
     const m = this.morph!;
-    const k = Math.min(1, (performance.now() - m.start) / 1300), e = ease(k);
+    const k = Math.min(1, (performance.now() - m.start) / MORPH), e = ease(k);
     this.t = m.up ? e : 1 - e;
     const target = this.world(m.from.x, m.from.y, m.from.g).lerp(this.world(m.to.x, m.to.y, m.to.g), e);
     const dist = Math.exp(Math.log(m.from.dist) * (1 - e) + Math.log(m.to.dist) * e);
@@ -222,14 +243,35 @@ export class Space {
       ? cards.reduce((v, { gr, i }) => v.add(this.world(gr.x + gr.w / 2, gr.y + gr.h / 2, i, 1)), new THREE.Vector3()).divideScalar(cards.length)
       : this.world(r.x + r.w / 2, r.y + r.h / 2, g, 1);
     const d1 = Math.max(r.w / this.camera.aspect, r.h) / 0.84 / (2 * Math.tan((FOV * Math.PI) / 360));
+    if (glide) { this.tween = null; this.chase = { to, d: d1 }; return; }
+    this.chase = null;
     this.tween = { from: this.controls.target.clone(), to, d0: this.camera.position.distanceTo(this.controls.target), d1, start: performance.now() };
   }
+
+  /** Where the camera is, to come back to: the flat map's centre and scale, or the tower camera's aim and place. */
+  viewpoint(): Viewpoint {
+    const v = this.view.target;
+    return this.mode === "3d" ? { mode: "3d", target: this.controls.target.clone(), position: this.camera.position.clone() } : { mode: "2d", ...v };
+  }
+
+  /** Fly back to a viewpoint taken in the same mode. */
+  restore(p: Viewpoint): void {
+    if (p.mode !== this.mode) return;
+    if (p.mode === "2d") { const w = this.view.width / p.s, h = this.view.height / p.s; this.view.fit({ x: p.cx - w / 2, y: p.cy - h / 2, w, h }, false, 0); return; }
+    const dir0 = this.camera.position.clone().sub(this.controls.target).normalize(), dir1 = p.position.clone().sub(p.target).normalize();
+    this.chase = null;
+    this.tween = { from: this.controls.target.clone(), to: p.target.clone(), d0: this.camera.position.distanceTo(this.controls.target), d1: p.position.distanceTo(p.target), start: performance.now(), dirs: [dir0, dir1] };
+  }
+
+  /** The user took the camera: stop any drift or flight towards a part. */
+  hold(): void { this.chase = null; this.tween = null; }
 
   /** The whole model: the map, or the tower. */
   home(): void {
     if (this.mode === "2d") { this.view.fit(this.layout.bounds, false, 0.04); return; }
     if (this.mode !== "3d") return;
     const to = this.towerCentre();
+    this.chase = null;
     this.tween = { from: this.controls.target.clone(), to, d0: this.camera.position.distanceTo(this.controls.target), d1: this.towerDist(), start: performance.now() };
   }
 
